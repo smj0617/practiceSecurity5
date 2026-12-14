@@ -511,3 +511,226 @@
   - A. 그렇습니다. 그래도 작성자 이름은 잠깐 예전 값이어도 괜찮다고 보고, 거의 모든 요청에서 DB 조회를 아끼는 쪽을 택한 것입니다(86강의 "가성비"). 토큰이 만료되어 새로 발급되면 새 이름이 들어갑니다.
 - Q. 이 커밋 전에 발급받은(`name`이 없는) 토큰을 쿠키에 가진 채로 요청하면요?
   - A. `AuthTokenService.payload`의 [37]에서 `name`이 `null`이 되고, [39]의 `Map.of`는 `null` 값을 허용하지 않아 `NullPointerException`이 납니다. 이 예외는 `Ut.jwt.payload`의 `try` 밖이라 잡히지 않습니다. 개발 중에만 생기는 상황이고, 다시 로그인하면 새 토큰을 받으므로 참고 코드대로 두었습니다. 같은 이유로 닉네임이 `null`인 회원은 토큰 발급([26])에서 실패하지만, 지금은 회원가입 때 닉네임이 항상 들어갑니다.
+
+## 커밋 004: 액세스 토큰이 만료·무효면 `apiKey`로 인증하고 새 액세스 토큰을 재발급 (88~89강)
+
+**변경 파일**
+
+| 파일 | 무엇이 바뀌었나 |
+|---|---|
+| `src/main/java/com/back/global/rq/Rq.java` | 액세스 토큰을 보냈는데 무효(만료·위조)라서 `apiKey`로 인증했으면, 새 액세스 토큰을 만들어 `accessToken` 쿠키와 `Authorization` 응답 헤더에 실음. 응답 헤더를 쓰는 `setHeader` 추가 |
+| `src/test/java/com/back/domain/member/member/controller/ApiV1MemberControllerTest.java` | `t6`: 틀린 액세스 토큰 + 올바른 `apiKey`로 `/me`를 부르면 새 토큰이 쿠키와 헤더에 같은 값으로 옴. hamcrest import 2줄 |
+
+참고 코드는 88강을 두 커밋(테스트 → 구현)으로 나눴는데, 테스트만 있는 커밋이라 진행 규칙대로 구현과 합쳤습니다. 참고 코드의 테스트 이름은 `t7`이지만, 이 저장소에는 `t6`이 없어서 `t6`으로 붙였습니다. 89강은 만료 시간을 10초로 줄였다가(`#{10}`) 다시 20분(`#{60*20}`)으로 되돌리는 두 커밋이라 최종 코드 변화가 없습니다. 그래서 설정 파일은 고치지 않고, 실행 인자(`--custom.accessToken.expirationSeconds=10`)로 10초를 줘서 직접 확인만 했습니다.
+
+### 88강: 액세스 토큰 갱신을 누가 하나
+
+| 방식 | 어떻게 | 장단점 |
+|---|---|---|
+| 프론트가 갱신 | 요청 → 401이면 `apiKey`로 새 토큰 발급 API 호출 → 원래 요청 재시도 | 요청마다 만료 대비와 재시도 코드를 짜야 해서 **매우 불편** |
+| 백엔드가 갱신 v1 (`Authorization` 헤더) | 요청마다 `Bearer {apiKey} {accessToken}`을 보냄. 토큰이 무효면 백엔드가 `apiKey`로 인증하고 **응답 헤더 `Authorization`에 새 토큰**을 실어 줌 | 요청이 토큰 만료로 실패하지 않음. 프론트는 응답 헤더를 보고 저장된 토큰만 바꾸면 됨 |
+| 백엔드가 갱신 v2 (쿠키) | 쿠키가 알아서 따라감. 토큰이 무효면 백엔드가 **`Set-Cookie`로 새 `accessToken` 쿠키**를 내려 줌 | 프론트가 할 일이 거의 없음. 토큰을 `localStorage`에 두지 않아도 되고, HttpOnly 쿠키라 자바스크립트로 훔칠 수 없어 **안전하고 편함** |
+
+이 커밋은 v1과 v2를 **둘 다** 합니다(새 토큰을 쿠키와 응답 헤더에 같이 실음). 강의의 Postman 스크립트(응답 헤더의 새 토큰으로 변수 교체)는 이 저장소에서 다루지 않습니다.
+
+### 89강: 정말 만료되면 재발급되나
+
+만료 시간을 10초로 줄이고, 로그인 → 11초 대기 → `GET /api/v1/members/me`를 호출합니다. 만료된 토큰이라 `apiKey`로 인증되고, 응답 헤더에 새 토큰이 옵니다(아래 결과 화면). 확인한 뒤 만료 시간은 20분으로 되돌립니다(이 저장소는 설정 파일을 바꾸지 않았으므로 되돌릴 것도 없습니다).
+
+### 코드 상세 설명
+
+> 줄 번호는 004 커밋 시점의 파일 기준입니다.
+
+**`Rq.java`**
+
+전 (003):
+
+```java
+45          Member member = null;
+46
+47          if (!accessToken.isBlank()) {
+48              Map<String, Object> payload = memberService.payload(accessToken);
+49
+50              if (payload != null) {
+51                  int id = (int) payload.get("id");
+52                  String username = (String) payload.get("username");
+53                  String name = (String) payload.get("name");
+54
+55                  member = new Member(id, username, name);
+56              }
+57          }
+58
+59          if (member == null) {
+60              member = memberService
+61                      .findByApiKey(apiKey)
+62                      .orElseThrow(() -> new ServiceException("401-3", "API 키가 유효하지 않습니다."));
+63          }
+64
+65          return member;
+66      }
+```
+
+후 (004):
+
+```java
+45          Member member = null;
+46          boolean isAccessTokenExists = !accessToken.isBlank();
+47          boolean isAccessTokenValid = false;
+48
+49          if (isAccessTokenExists) {
+50              Map<String, Object> payload = memberService.payload(accessToken);
+51
+52              if (payload != null) {
+53                  int id = (int) payload.get("id");
+54                  String username = (String) payload.get("username");
+55                  String name = (String) payload.get("name");
+56
+57                  member = new Member(id, username, name);
+58
+59                  isAccessTokenValid = true;
+60              }
+61          }
+62
+63          if (member == null) {
+64              member = memberService
+65                      .findByApiKey(apiKey)
+66                      .orElseThrow(() -> new ServiceException("401-3", "API 키가 유효하지 않습니다."));
+67          }
+68
+69          if (isAccessTokenExists && !isAccessTokenValid) {
+70              String actorAccessToken = memberService.genAccessToken(member);
+71
+72              setCookie("accessToken", actorAccessToken);
+73              setHeader("Authorization", actorAccessToken);
+74          }
+75
+76          return member;
+77      }
+```
+
+- **[46]** 새 줄입니다. "액세스 토큰을 보냈는가"를 변수에 담습니다. 전에는 [47]의 `if` 조건에 바로 썼는데, [69]에서 한 번 더 써야 해서 이름을 붙였습니다.
+- **[47]** 새 줄입니다. "액세스 토큰이 유효했는가"입니다. 처음에는 `false`로 두고, 검증을 통과하면 [59]에서 `true`로 바꿉니다.
+- **[49]** 전의 [47] `if (!accessToken.isBlank())`와 같은 뜻을 [46]의 변수로 씁니다.
+- **[50~57]** 바뀌지 않았습니다(줄 번호만 2씩 밀림). 토큰을 검증하고 유효하면 회원 객체를 만듭니다.
+- **[58]** 빈 줄입니다.
+- **[59]** 새 줄입니다. 여기까지 왔으면 토큰이 유효했다는 뜻이라 `true`로 바꿉니다.
+- **[63~67]** 바뀌지 않았습니다. 토큰이 없거나 무효면 `apiKey`로 DB에서 찾고, 없으면 `401-3`입니다.
+- **[68]** 빈 줄입니다.
+- **[69]** 새 블록의 조건입니다. **토큰을 보냈는데(`isAccessTokenExists`) 무효였을 때(`!isAccessTokenValid`)만** 재발급합니다. 여기까지 왔다면 [63~67]에서 `apiKey`로 인증에 성공했다는 뜻입니다(실패했으면 `401-3` 예외로 이미 나감).
+  - 토큰이 유효하면: 재발급할 필요가 없습니다.
+  - 토큰을 아예 안 보냈으면(`Bearer user1`처럼 `apiKey`만): 이 클라이언트는 토큰을 쓰지 않는 것으로 보고 재발급하지 않습니다.
+- **[70]** `apiKey`로 찾은 회원(DB에서 가져온 진짜 엔티티)으로 새 액세스 토큰을 만듭니다. `id`, `username`, `name`이 다 들어갑니다(커밋 003).
+- **[71]** 빈 줄입니다.
+- **[72]** 새 토큰을 `accessToken` 쿠키로 내려 줍니다(v2 방식). 기존 `setCookie`라서 `Path=/`, `HttpOnly`가 붙고, 브라우저는 다음 요청부터 새 쿠키를 보냅니다.
+- **[73]** 같은 토큰을 응답 헤더 `Authorization`에도 싣습니다(v1 방식). 헤더로 토큰을 보내는 클라이언트(앱 등)는 이 값으로 저장된 토큰을 바꿉니다. 값은 `Bearer ` 없이 토큰 문자열만입니다.
+- **[74~75]** 블록 끝과 빈 줄입니다. **[76]** 회원을 돌려주는 것은 전과 같습니다.
+
+후 (004), 새 메서드:
+
+```java
+86      private void setHeader(String name, String value) {
+87          if (value == null) value = "";
+88
+89          if (value.isBlank()) {
+90              resp.setHeader(name, "");
+91          } else {
+92              resp.setHeader(name, value);
+93          }
+94      }
+95
+```
+
+- **[86]** 응답 헤더를 쓰는 메서드입니다. `Rq` 안에서만 쓰므로 `private`입니다. 바로 위 `getHeader`([79~84])와 짝입니다.
+- **[87]** `null`이 오면 빈 문자열로 바꿔, 아래에서 `null` 검사를 따로 하지 않게 합니다(`setCookie`와 같은 방식).
+- **[88]** 빈 줄입니다.
+- **[89~90]** 값이 비었으면 헤더를 빈 값으로 둡니다.
+- **[91~93]** 아니면 받은 값을 그대로 씁니다. `setHeader`는 같은 이름의 헤더가 있으면 덮어씁니다. 지금은 [89~93]의 두 갈래가 결국 같은 일을 하지만, `setCookie`처럼 "빈 값이면 특별 처리" 자리를 미리 나눠 둔 참고 코드 모양 그대로입니다.
+- **[94~95]** 메서드 끝과 빈 줄입니다.
+
+**`ApiV1MemberControllerTest.java`**
+
+```java
+19  import static org.hamcrest.Matchers.blankOrNullString;
+20  import static org.hamcrest.Matchers.not;
+...
+199
+200     @Test
+201     @DisplayName("엑세스 토큰이 만료되었거나 유효하지 않다면 apiKey를 통해서 재발급")
+202     void t6() throws Exception {
+203         Member actor = memberService.findByUsername("user1").get();
+204         String actorApiKey = actor.getApiKey();
+205
+206         ResultActions resultActions = mvc
+207                 .perform(
+208                         get("/api/v1/members/me")
+209                                 .header("Authorization", "Bearer " + actorApiKey + " wrong-access-token")
+210                 )
+211                 .andDo(print());
+212
+213         resultActions
+214                 .andExpect(handler().handlerType(ApiV1MemberController.class))
+215                 .andExpect(handler().methodName("me"))
+216                 .andExpect(status().isOk())
+217                 .andExpect(header().string("Authorization", not(blankOrNullString())))
+218                 .andExpect(
+219                         result -> {
+220                             Cookie accessTokenCookie = result.getResponse().getCookie("accessToken");
+221                             assertThat(accessTokenCookie.getValue()).isNotBlank();
+222                             assertThat(accessTokenCookie.getPath()).isEqualTo("/");
+223                             assertThat(accessTokenCookie.isHttpOnly()).isTrue();
+224
+225                             String headerAuthorization = result.getResponse().getHeader("Authorization");
+226                             assertThat(headerAuthorization).isNotBlank();
+227
+228                             assertThat(headerAuthorization).isEqualTo(accessTokenCookie.getValue());
+229                         }
+230                 );
+231     }
+```
+
+- **[19~20]** hamcrest 매처 import입니다. [217]에서 `not(blankOrNullString())`("비어 있지 않고 `null`도 아님")으로 씁니다.
+- **[199]** 앞 테스트(`t5`)와 사이의 빈 줄입니다.
+- **[200~202]** 새 테스트 `t6`입니다.
+- **[203~204]** `user1`과 그의 진짜 `apiKey`를 가져옵니다.
+- **[205]** 빈 줄입니다.
+- **[206~208]** `GET /api/v1/members/me` 요청을 만듭니다.
+- **[209]** 핵심 줄입니다. `apiKey`는 진짜, 액세스 토큰 자리에는 `wrong-access-token`이라는 무효 값을 넣습니다. 만료된 토큰과 같은 상황입니다(둘 다 `Ut.jwt.payload`가 `null`).
+- **[210~212]** 요청 끝, 출력, 빈 줄입니다.
+- **[213~216]** `me`가 처리하고 200이면 됩니다. 토큰이 무효여도 `apiKey`로 인증되어 **요청이 실패하지 않습니다.**
+- **[217]** 응답 헤더 `Authorization`에 값이 있어야 합니다([73]).
+- **[218~219]** 응답을 직접 꺼내 보는 검증입니다.
+- **[220~223]** 응답의 `accessToken` 쿠키가 값이 있고, `Path=/`, `HttpOnly`인지 확인합니다([72]).
+- **[224]** 빈 줄입니다.
+- **[225~226]** 응답 헤더 `Authorization` 값을 꺼내고 비어 있지 않은지 확인합니다.
+- **[227]** 빈 줄입니다.
+- **[228]** 쿠키와 헤더에 **같은 토큰**이 실렸는지 확인합니다([70]에서 만든 하나를 두 곳에 실었으므로).
+- **[229~231]** 람다, `andExpect`, 메서드 끝입니다.
+
+**테스트 결과**: `./gradlew test` 전체 통과 (32개 = 31개 + `t6`).
+
+**직접 확인** (`bootRun`에 `--custom.accessToken.expirationSeconds=10`을 주고 실행 → `user1` 로그인으로 토큰 받기 → 11초 대기 → Swagger `Authorize`에 `user1 {만료된 토큰}` → `GET /api/v1/members/me`)
+
+| | 전 (003) | 후 (004) |
+|---|---|---|
+| 응답 코드 | 200 (`apiKey`로 인증) | 200 (`apiKey`로 인증) |
+| 응답 헤더 `authorization` | 없음 | 새 액세스 토큰 |
+| 응답 `Set-Cookie` | 없음 | `accessToken=새 토큰; Path=/; HttpOnly` (Swagger 화면에는 브라우저가 숨겨서 안 보임, 테스트 [220~223]으로 확인) |
+
+**결과 화면**
+
+전 (003): 만료된 토큰이라 `apiKey`로 인증은 되지만 새 토큰은 없음. 클라이언트는 계속 만료된 토큰을 보내고, 매번 `apiKey`로 DB를 조회하게 됨
+
+![004 전](docs/images/004-me-before.png)
+
+후 (004): 응답 헤더에 `authorization: eyJ…`(새 액세스 토큰)가 옴
+
+![004 후](docs/images/004-me.png)
+
+### 확인 질문과 답
+
+- Q. 재발급이 없으면(커밋 003) 무엇이 문제였나요?
+  - A. 요청은 `apiKey` 덕분에 성공하지만, 클라이언트는 만료된 토큰을 계속 보내고 서버는 매번 `findByApiKey`로 DB를 봅니다. 액세스 토큰을 쓰는 이유(DB 없는 빠른 인증)가 사라집니다. 재발급하면 다음 요청부터 다시 토큰으로 인증됩니다.
+- Q. 토큰을 아예 안 보내고 `apiKey`만 보내면 재발급되나요?
+  - A. 안 됩니다. [69]의 조건이 `isAccessTokenExists && !isAccessTokenValid`라서 "토큰을 보냈는데 무효"일 때만 재발급합니다.
+- Q. 왜 쿠키와 응답 헤더 두 곳에 다 싣나요?
+  - A. 클라이언트마다 토큰을 보내는 방식이 다르기 때문입니다. 브라우저(쿠키 방식)는 `Set-Cookie`로 자동 교체되고, 헤더로 보내는 클라이언트는 응답 헤더 `Authorization`을 보고 직접 교체합니다.
