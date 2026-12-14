@@ -1236,3 +1236,204 @@ if (!actor.isAdmin())             // 인가: 너는 여기 들어올 수 있니?
   - A. `int`로 바꿀 수 없어서 `getItem`이 실행되기 전에 스프링이 타입 변환 오류를 냅니다(400 계열 응답). 메서드 안 코드는 실행되지 않습니다.
 - Q. 지금 이 API는 누가 호출할 수 있나요?
   - A. 아무나 호출할 수 있습니다. `Rq`도 쓰지 않아서 로그인조차 확인하지 않습니다. 화면에서 `Authorize`에 토큰을 넣었지만 결과에 영향이 없습니다. 관리자만 쓰게 막는 것은 93강(커밋 008)에서 합니다.
+
+## 커밋 008: 관리자용 API는 관리자만 사용하도록 제한 (93강)
+
+**변경 파일**
+
+| 파일 | 무엇이 바뀌었나 |
+|---|---|
+| `src/main/java/com/back/domain/member/member/entity/Member.java` | `isAdmin()` 추가: `username`이 `system`·`admin`이면 관리자 |
+| `src/main/java/com/back/domain/member/member/controller/ApiV1AdmMemberController.java` | `Rq` 주입, `getItems()`·`getItem()` 맨 앞에서 로그인 확인 + 관리자 아니면 `403-1` |
+| `src/test/java/com/back/domain/member/member/controller/ApiV1AdmMemberControllerTest.java` | `t1`·`t2`는 `admin`으로 요청, `t3`·`t4`(`user1`이면 403) 추가 |
+
+참고 코드는 93강을 두 커밋(테스트 먼저 → 구현)으로 나눴는데, 테스트만 있는 커밋이라 진행 규칙대로 구현과 합쳤습니다.
+
+### 왜 바꾸나
+
+- 커밋 005·007의 관리자용 API는 인증도 인가도 없어서, 로그인하지 않은 사람도 회원 전체의 `username`을 볼 수 있었습니다.
+- 90강에서 정리한 대로 두 단계로 막습니다.
+  - **인증**(너 누구야?): `rq.getActor()`. 로그인 정보가 없거나 틀리면 401.
+  - **인가**(너 이거 해도 돼?): `actor.isAdmin()`. 로그인은 했지만 관리자가 아니면 403.
+- 아직 회원에 "역할(role)" 컬럼이 없습니다. 그래서 이번에는 `username`이 `system`이나 `admin`인 회원을 관리자로 봅니다. 가장 간단한 기준으로 먼저 기능을 막아 두는 단계입니다.
+- 검사는 URL 패턴으로 한꺼번에 하지 않고, 각 메서드 맨 앞에서 직접 합니다(강의 방식).
+
+### 코드 상세 설명
+
+> 줄 번호는 008 커밋 시점의 파일 기준입니다.
+
+**`Member.java`**
+
+전 (007):
+
+```java
+43      public void modifyApiKey(String apiKey) {
+44          this.apiKey = apiKey;
+45      }
+46  }
+```
+
+후 (008):
+
+```java
+43      public void modifyApiKey(String apiKey) {
+44          this.apiKey = apiKey;
+45      }
+46
+47      public boolean isAdmin() {
+48          if ("system".equals(username)) return true;
+49          if ("admin".equals(username)) return true;
+50
+51          return false;
+52      }
+53  }
+```
+
+- **[47]** "이 회원이 관리자인가?"를 엔티티가 스스로 답하는 메서드입니다. 판단 규칙을 한곳에 두면, 나중에 역할 컬럼으로 바꿀 때 이 메서드만 고치면 됩니다.
+- **[48~49]** 초기 데이터의 `system`, `admin` 회원이면 관리자입니다. `"system".equals(username)`처럼 상수를 앞에 두면 `username`이 `null`이어도 NPE가 나지 않습니다.
+- **[51]** 그 밖의 회원은 관리자가 아닙니다.
+- 토큰으로 만든 `Member`(커밋 002, DB 조회 없음)에도 `username`이 들어 있어서 `isAdmin()`이 그대로 동작합니다.
+
+**`ApiV1AdmMemberController.java`**
+
+전 (007):
+
+```java
+ 5  import com.back.domain.member.member.service.MemberService;
+ 6  import io.swagger.v3.oas.annotations.security.SecurityRequirement;
+...
+21  public class ApiV1AdmMemberController {
+22      private final MemberService memberService;
+23
+24      @GetMapping
+25      @Transactional(readOnly = true)
+26      public List<MemberWithUsernameDto> getItems() {
+27          List<Member> members = memberService.findAll();
+...
+35      @GetMapping("/{id}")
+36      @Transactional(readOnly = true)
+37      public MemberWithUsernameDto getItem(@PathVariable int id) {
+38          Member member = memberService.findById(id).get();
+```
+
+후 (008):
+
+```java
+ 5  import com.back.domain.member.member.service.MemberService;
+ 6  import com.back.global.exception.ServiceException;
+ 7  import com.back.global.rq.Rq;
+ 8  import io.swagger.v3.oas.annotations.security.SecurityRequirement;
+...
+24  public class ApiV1AdmMemberController {
+25      private final MemberService memberService;
+26      private final Rq rq;
+27
+28      @GetMapping
+29      @Transactional(readOnly = true)
+30      public List<MemberWithUsernameDto> getItems() {
+31          Member actor = rq.getActor();
+32
+33          if (!actor.isAdmin())
+34              throw new ServiceException("403-1", "권한이 없습니다.");
+35
+36          List<Member> members = memberService.findAll();
+...
+43      @GetMapping("/{id}")
+44      @Transactional(readOnly = true)
+45      public MemberWithUsernameDto getItem(@PathVariable int id) {
+46          Member actor = rq.getActor();
+47
+48          if (!actor.isAdmin())
+49              throw new ServiceException("403-1", "권한이 없습니다.");
+50
+51          Member member = memberService.findById(id).get();
+```
+
+- **[6~7]** 권한 오류를 던질 `ServiceException`, 로그인한 사람을 알아낼 `Rq`의 import입니다. 두 줄 늘어서 아래 줄 번호가 2씩 밀렸습니다.
+- **[26]** `Rq`를 주입받습니다. `@RequiredArgsConstructor`가 `final` 필드로 생성자를 만들어 줍니다. 한 줄 늘어서 그 아래는 3씩 밀렸습니다.
+- **[31]** 인증입니다. 요청의 `Authorization` 헤더나 쿠키로 누구인지 알아냅니다. 정보가 없거나 틀리면 여기서 401 예외가 나고 아래는 실행되지 않습니다.
+- **[33~34]** 인가입니다. 로그인한 사람이 관리자가 아니면 `403-1 권한이 없습니다.`를 던집니다. 전역 예외 처리기가 이를 `RsData` 응답(403)으로 바꿉니다.
+- **[35~36]** 빈 줄과 기존 코드입니다(전 [27]). 검사를 모두 통과한 경우에만 회원 목록을 조회합니다.
+- **[46~49]** 단건조회도 같은 검사를 맨 앞에 넣었습니다. 관리자 API마다 같은 4줄이 반복되는데, 이 중복은 뒤의 강의에서 정리합니다.
+- **[51]** 기존 코드(전 [38])입니다.
+
+**`ApiV1AdmMemberControllerTest.java`**
+
+`t1`(다건조회), 전 (007):
+
+```java
+34      void t1() throws Exception {
+35          ResultActions resultActions = mvc
+36                  .perform(
+37                          get("/api/v1/adm/members")
+38                  )
+```
+
+후 (008):
+
+```java
+34      void t1() throws Exception {
+35          Member actor = memberService.findByUsername("admin").get();
+36          String actorApiKey = actor.getApiKey();
+37
+38          ResultActions resultActions = mvc
+39                  .perform(
+40                          get("/api/v1/adm/members")
+41                                  .header("Authorization", "Bearer " + actorApiKey)
+42                  )
+```
+
+- **[35~36]** 이제 관리자만 성공하므로 `admin` 회원의 `apiKey`를 준비합니다.
+- **[41]** 그 `apiKey`를 `Authorization: Bearer …` 헤더로 보냅니다. 나머지 검증은 그대로입니다.
+- `t2`(단건조회, [88~89], [96])도 같은 4줄이 똑같이 들어갔습니다.
+
+새 테스트 `t3`(다건조회, 권한 없음):
+
+```java
+64      @Test
+65      @DisplayName("다건조회, without permission")
+66      void t3() throws Exception {
+67          Member actor = memberService.findByUsername("user1").get();
+68          String actorApiKey = actor.getApiKey();
+69
+70          ResultActions resultActions = mvc
+71                  .perform(
+72                          get("/api/v1/adm/members")
+73                                  .header("Authorization", "Bearer " + actorApiKey)
+74                  )
+75                  .andDo(print());
+76
+77          resultActions
+78                  .andExpect(handler().handlerType(ApiV1AdmMemberController.class))
+79                  .andExpect(handler().methodName("getItems"))
+80                  .andExpect(status().isForbidden())
+81                  .andExpect(jsonPath("$.resultCode").value("403-1"))
+82                  .andExpect(jsonPath("$.msg").value("권한이 없습니다."));
+83      }
+```
+
+- **[67~68]** 일반 회원 `user1`의 `apiKey`입니다. "로그인은 했지만 관리자가 아닌" 경우를 만듭니다.
+- **[72~73]** 같은 관리자 API를 `user1` 인증으로 부릅니다.
+- **[78~79]** 요청이 `getItems`까지 도착했는지 확인합니다. 막힌 곳이 메서드 안의 권한 검사라는 뜻입니다.
+- **[80~82]** 403 상태, `403-1` 코드, "권한이 없습니다." 메시지를 확인합니다.
+- 새 테스트 `t4`([113~134])는 단건조회(`/api/v1/adm/members/1`, `getItem`)로 같은 내용을 확인합니다.
+- 테스트 순서는 참고 코드처럼 `t1`, `t3`, `t2`, `t4`입니다(성공·실패를 쌍으로 둠).
+
+**테스트 결과**: `./gradlew test` 전체 통과 (36개, `t3`·`t4` 2개 늘어남).
+
+**결과 화면**: Swagger `Authorize`에 `{아이디} {액세스 토큰}`을 넣고 `GET /api/v1/adm/members` 실행
+
+`user1`: 403 `권한이 없습니다.`
+
+![008 user1](docs/images/008-adm-members-user1.png)
+
+`admin`: 200 회원 목록
+
+![008 admin](docs/images/008-adm-members-admin.png)
+
+### 확인 질문과 답
+
+- Q. 로그인하지 않고 호출하면 403인가요?
+  - A. 아닙니다. [31] `rq.getActor()`에서 먼저 막혀 401(`401-1 로그인 후 이용해주세요.`)입니다. "누구인지 모름"은 401, "누구인지는 알지만 권한 없음"은 403입니다.
+- Q. 이름이 `admin`인 회원을 새로 가입하면 관리자가 되나요?
+  - A. `username`이 `unique`라서 이미 있는 `admin`으로는 가입할 수 없습니다. 다만 "아이디가 곧 권한"인 방식은 임시 방법이고, 실제 서비스에서는 역할 정보를 따로 둡니다.
