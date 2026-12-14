@@ -18,3 +18,274 @@
 강의 하나를 "커밋 하나 = 개념 하나"로 나눠 구현합니다. 커밋 메시지는 `002: …`처럼 번호를 이어서 매기고, 제목 끝에 강의 번호를 적습니다.
 코드가 없는 강의는 커밋하지 않고 짧은 메모만 남깁니다.
 커밋마다 무엇을 했는지와 결과 화면을 남깁니다. API가 바뀌면 Swagger UI 응답 화면, 동작이 그대로이면 커밋 변경점을 캡처합니다(`docs/images/`).
+
+## 커밋 002: 액세스 토큰이 유효하면 DB 조회 없이 토큰 정보로 `Member`를 만든다 (77~84강)
+
+**변경 파일**
+
+| 파일 | 무엇이 바뀌었나 |
+|---|---|
+| `src/main/java/com/back/global/rq/Rq.java` | 액세스 토큰이 유효하면 `memberService.findById(id)`(DB 조회) 대신 토큰의 `id`, `username`으로 `new Member(id, username)` |
+| `src/main/java/com/back/domain/member/member/entity/Member.java` | `Member(int id, String username)` 생성자 추가 |
+| `src/main/java/com/back/global/jpa/entity/BaseEntity.java` | `id`에 `@Setter(PROTECTED)` 추가(자식 클래스만 `setId` 가능)와 import 2줄 |
+| `src/test/java/com/back/domain/post/post/controller/ApiV1PostControllerTest.java` | 81강 테스트 `t14`(헤더), `t15`(쿠키): `apiKey`가 틀려도 액세스 토큰이 유효하면 글 작성 성공. `Cookie` import |
+
+76~80강과 82~83강은 코드가 없는 개념 강의라 아래에 메모로 남겼습니다. 81강은 테스트만 추가하는 강의(커밋 001 코드로도 이미 통과)라서, 진행 규칙대로 관련 코드 커밋인 84강과 합쳤습니다. 참고 코드는 84강을 두 커밋(`id`를 `protected`로 열고 `this.id = id` → 다시 `private`으로 두고 `@Setter(PROTECTED)`·`setId(id)`)으로 나눴는데, 최종 모양만 넣었습니다. 참고 코드의 84강 첫 커밋에는 `Member.java`의 `import lombok.Setter;` 삭제도 있지만, 이 저장소의 `Member.java`에는 그 import가 원래 없어서 해당 줄은 없습니다.
+
+### 76강 메모: JWT 관련 지금까지 정리 (코드 커밋 없음)
+
+76강은 60~75강에서 만든 JWT 액세스 토큰을 말로 다시 정리하는 강의라 코드가 바뀌지 않습니다.
+
+| 강의의 말 | 우리 코드에서는 |
+|---|---|
+| 액세스 토큰 == JWT, 회원의 `id`(또는 `username`)가 들어 있다 | `AuthTokenService.genAccessToken(member)`가 `{"id": …, "username": …}`를 담아 발급 |
+| 위조방지코드 == 서명(정보 + 시크릿 키) | `Ut.jwt.toString`의 `.signWith(secretKey)` (시크릿 키는 `custom.jwt.secretKey` 설정값) |
+| JWT == base64Encode(서명이 붙은 정보) | `.compact()`가 `헤더.페이로드.서명`을 Base64URL로 이어 붙인 문자열을 만듦 |
+| JWT 인증 == 인증(JWT, 시크릿 키) | `Ut.jwt.payload`의 `Jwts.parser().verifyWith(secretKey)…parseSignedClaims(jwtStr)` |
+
+**JWT 인증 결과 세 가지**
+
+| 결과 | 의미 | 우리 코드의 반응 |
+|---|---|---|
+| 1. 성공 | claims(payload: `id`, `username`)를 얻는다. 우리 시크릿 키로 만든 토큰이므로 안의 값은 **믿어도 된다** | `Ut.jwt.payload`가 `Map`을 돌려주고, `Rq.getActor()`가 그 `id`·`username`으로 회원 객체를 만듦(이 커밋부터) |
+| 2. 실패(위조) | 우리 시크릿 키로 만든 토큰이 아니다. 해커가 내용을 바꾸면 서명이 맞지 않아 바로 들킨다 | `parseSignedClaims`가 `SignatureException`을 던지고 `catch`에서 `null` 반환 → `apiKey`로 인증 |
+| 3. 실패(만료) | 만료 시간(`exp`)이 지났다 | `ExpiredJwtException` → 마찬가지로 `null` 반환 → `apiKey`로 인증 |
+
+핵심은 **시크릿 키를 해커가 모르는 한 JWT는 위조할 수 없다**는 점입니다. 그래서 서버는 DB를 보지 않고 서명만 확인해도 "누가 보냈는지"를 믿을 수 있습니다. 이 커밋에서 `Rq.getActor()`가 바로 이 성질을 이용해 DB 조회를 없앱니다.
+
+**76강 확인 질문**
+
+- Q. 해커가 JWT 가운데 부분(payload)의 `id`를 1에서 2로 바꿔 보내면 어떻게 되나요?
+  - A. payload가 바뀌면 서명을 다시 계산한 값이 원래 서명과 달라집니다. 시크릿 키가 없으니 맞는 서명을 새로 만들 수도 없습니다. 그래서 `Ut.jwt.payload`가 `null`을 돌려주고(결과 2), `getActor()`는 `apiKey`로만 인증합니다.
+- Q. JWT 안의 `username`은 암호화되어 있나요?
+  - A. 아닙니다. Base64URL은 인코딩일 뿐이라 누구나 풀어 볼 수 있습니다. 서명은 "조작을 막는 것"이지 "내용을 숨기는 것"이 아니므로, 비밀번호 같은 값은 넣으면 안 됩니다.
+
+### 77강 메모: 액세스 토큰은 일찍 폐기할 수 없다 (코드 커밋 없음)
+
+- 액세스 토큰을 만료 전에 못 쓰게 하려면 "블랙리스트"를 만들어 요청마다 DB에서 "이 토큰이 블랙리스트에 있나?"를 확인해야 합니다.
+- 그러면 액세스 토큰의 가장 큰 장점인 **DB 없이 빠른 인증**이 사라집니다.
+- 그래서 폐기하지 않고 **만료 시간을 짧게** 잡아 자연스럽게 못 쓰게 합니다. 탈취당해도 피해가 짧은 시간으로 제한됩니다. 우리 설정은 `custom.accessToken.expirationSeconds`(praticeSecurity4 커밋 012, 20분)입니다.
+
+### 78강 메모: 리프레시 토큰이 필요한 이유 (코드 커밋 없음)
+
+- 액세스 토큰은 금방 만료되는데, 그때마다 다시 로그인하면 불편합니다.
+- 그래서 만료 시간이 긴 **리프레시 토큰**을 따로 주고, 액세스 토큰이 만료되면 리프레시 토큰으로 새 액세스 토큰을 받습니다. 우리 코드에서는 `apiKey`가 리프레시 토큰 역할입니다.
+- 강의의 계산 문제(액세스 5분, 리프레시 20분, 1초에 한 번 요청, 0분에 로그인): 리프레시 토큰은 5·10·15·20분에 **4번** 쓰이고, 20분에 받은 액세스 토큰이 25분까지 살아 있으므로 **최대 25분** 로그인이 유지됩니다. 그동안 액세스 토큰은 25분 × 60초 = **1,500번** 쓰입니다.
+
+### 79강 메모: 리프레시 토큰 다루는 방법 (코드 커밋 없음)
+
+| 구분 | 정석 방법 | 강사 방법 (우리 코드) |
+|---|---|---|
+| 만료 기간 | 있음 | 없음 (`apiKey`는 무한) |
+| 갱신 방식 | 액세스 토큰 갱신 때 리프레시 토큰도 새로 발급 | 액세스 토큰만 갱신 |
+| 동시 요청 | 여러 요청이 동시에 갱신하면 꼬일 수 있음 | 꼬이지 않음 |
+| 보안 / 난이도 | 더 좋음 / 어려움 | 적당(실무에서 충분) / 쉬움 |
+
+### 80강 메모: 최대한 액세스 토큰을 쓰자 (코드 커밋 없음)
+
+| 구분 | 액세스 토큰 | 리프레시 토큰(`apiKey`) |
+|---|---|---|
+| 만료 | 있음, 만료되면 갱신 | 없음 |
+| 저장 위치 | 클라이언트 | 서버(DB)와 클라이언트 |
+| 확인 속도 | 매우 빠름 (서명 계산만, DB 없음) | 느림 (DB 조회) |
+
+그래서 요청이 오면 **액세스 토큰을 먼저** 보고, 안 될 때만 `apiKey`로 DB를 봅니다(praticeSecurity4 커밋 014의 `getActor` 순서).
+
+### 81강: `apiKey`가 틀려도 액세스 토큰만 맞으면 성공한다 (테스트)
+
+`getActor()`는 액세스 토큰이 유효하면 `apiKey`를 아예 확인하지 않습니다. `apiKey`는 "비어 있지 않은지"만 봅니다(`401-1`). 이것을 헤더와 쿠키 두 방식으로 테스트에 고정했습니다(`t14`, `t15`).
+
+### 82~83강 메모: 토큰 인증인데 아직 DB를 본다, 그리고 트랜잭션 (코드 커밋 없음)
+
+- 82강: 커밋 001 시점의 `getActor()`는 토큰이 유효해도 `memberService.findById(id)`로 `select … where id=?`를 실행했습니다(주석에 "임시코드"라고 적어 둔 부분). DB를 안 보려고 JWT를 쓰는 것인데 여전히 DB를 봅니다. 이것을 84강에서 고칩니다.
+- 83강: 트랜잭션이 중첩되면(`@Transactional` 메서드가 또 다른 `@Transactional` 메서드를 부르면) **가장 바깥 트랜잭션 하나만** 실제로 동작합니다. 영속성 컨텍스트(엔티티를 잠깐 기억하는 공간)는 트랜잭션과 함께 생기고 함께 사라집니다. 그래서 컨트롤러의 `@Transactional` 안에서 `findById`를 하면 같은 영속성 컨텍스트가 회원 엔티티를 관리합니다. 84강에서는 이 과정을 거치지 않고 `new`로 회원 객체를 직접 만듭니다.
+
+### 84강: 토큰 정보로 `Member`를 직접 만든다
+
+- 토큰의 payload에는 이미 `id`와 `username`이 있습니다. 서명이 맞으면 이 두 값은 믿을 수 있으므로(76강) DB에 다시 물어볼 필요가 없습니다.
+- 그래서 `new Member(id, username)`로 회원 객체를 만듭니다. JPA가 관리하는 엔티티가 아니고 **필드 두 개만 채워진 객체**입니다. `nickname`, `password`, `apiKey`, `createDate`는 `null`입니다.
+- 그래도 지금 기능은 다 됩니다.
+  - 글 작성: `Post`의 `author`는 `@ManyToOne`이라 저장할 때 `author`의 `id`만 FK로 씁니다.
+  - 글 수정·삭제 권한 검사: `Post.checkActorCanModify`/`checkActorCanDelete`는 `author.equals(actor)`인데, `BaseEntity.equals`가 `id`만 비교합니다.
+- 대신 **`id`, `username` 말고 다른 값을 쓰는 곳은 `null`이 나옵니다.** 아래 결과 화면의 `authorName: null`과, `GET /api/v1/members/me`의 `name: null`이 그렇습니다. 이 문제는 85강(작성자 이름)과 87강(내 정보 조회)에서 다룹니다.
+- `MemberService.findById`는 이제 `Rq`에서 쓰지 않지만, 참고 코드처럼 그대로 두었습니다.
+
+### 코드 상세 설명
+
+> 줄 번호는 002 커밋 시점의 파일 기준입니다.
+
+**`Rq.java`**
+
+전 (001):
+
+```java
+50              if (payload != null) {
+51                  int id = (int) payload.get("id");
+52                  member = memberService.findById(id) // 임시코드, 추후 DB 조회 없이 회원객체 생성할 예정
+53                          .orElse(null);
+54              }
+```
+
+후 (002):
+
+```java
+50              if (payload != null) {
+51                  int id = (int) payload.get("id");
+52                  String username = (String) payload.get("username");
+53
+54                  member = new Member(id, username);
+55              }
+```
+
+- **[51]** 바뀌지 않았습니다. 토큰 payload에서 `id`를 꺼냅니다.
+- **[52]** 새 줄입니다. payload에서 `username`도 꺼냅니다. `payload`는 `Map<String, Object>`라 `(String)`으로 형변환합니다. 토큰을 만들 때(`AuthTokenService.genAccessToken`) `"username"` 키로 넣었으므로 항상 들어 있습니다.
+- **[53]** 빈 줄입니다.
+- **[54]** 전의 [52~53] 두 줄(`findById(id)` + `.orElse(null)`)을 대신합니다. DB에 묻지 않고 토큰의 두 값으로 `Member`를 바로 만듭니다. 그래서 `select … where id=?`가 사라집니다. 전에는 회원이 DB에서 지워졌으면 `null`이 되어 `apiKey`로 넘어갔지만, 이제는 토큰이 유효한 동안(만료 시간까지) 그 회원으로 인증됩니다. 액세스 토큰을 일찍 폐기할 수 없다는 77강 내용과 같은 성질입니다.
+- 아래의 `member == null`(토큰 없음·무효)이면 `findByApiKey`로 찾는 부분은 그대로입니다. 줄이 하나 늘어 전 [57~61]이 [58~62]가 되었습니다.
+
+**`Member.java`**
+
+```java
+22      public Member(int id, String username) {
+23          setId(id);
+24          this.username = username;
+25      }
+26
+```
+
+- **[22]** 새 생성자입니다. 토큰에서 꺼낸 두 값만 받습니다. 기존 `Member(String username, String password, String nickname)`(회원가입용)은 그 아래([27~32])에 그대로 있습니다.
+- **[23]** `id`는 부모 `BaseEntity`의 `private` 필드라 `this.id = id`로는 접근할 수 없습니다. 그래서 `BaseEntity`에 만든 `protected` 세터 `setId`로 넣습니다.
+- **[24]** `username`은 `Member` 자신의 필드라 바로 넣습니다.
+- **[25]** 생성자 끝, **[26]** 다음 생성자와 사이의 빈 줄입니다.
+
+**`BaseEntity.java`**
+
+```java
+ 7  import lombok.Getter;
+ 8  import lombok.Setter;
+...
+16  import static jakarta.persistence.GenerationType.IDENTITY;
+17  import static lombok.AccessLevel.PROTECTED;
+...
+23      @Id
+24      @GeneratedValue(strategy = IDENTITY)
+25      @Setter(PROTECTED)
+26      private int id;
+```
+
+- **[8]** 롬복 `@Setter` import입니다.
+- **[17]** `AccessLevel.PROTECTED`를 `PROTECTED`로 짧게 쓰려는 static import입니다.
+- **[25]** 롬복이 `protected void setId(int id)`를 만들어 줍니다. `protected`라서 **자식 클래스(`Member`, `Post` 등)와 같은 패키지만** 부를 수 있고, 컨트롤러 같은 바깥 코드는 `id`를 바꿀 수 없습니다. 필드는 `private`으로 그대로 둡니다. 참고 코드의 첫 커밋처럼 필드 자체를 `protected`로 열면 자식이 `id`를 마음대로 읽고 쓸 수 있으므로, 세터 하나만 여는 쪽이 범위가 좁습니다.
+
+**`ApiV1PostControllerTest.java`**
+
+```java
+ 7  import jakarta.servlet.http.Cookie;
+...
+76      @Test
+77      @DisplayName("글 작성, with wrong apiKey, with valid accessToken")
+78      void t14() throws Exception {
+79          Member actor = memberService.findByUsername("user1").get();
+80          String actorAccessToken = memberService.genAccessToken(actor);
+81
+82          ResultActions resultActions = mvc
+83                  .perform(
+84                          post("/api/v1/posts")
+85                                  .header("Authorization", "Bearer wrong-api-key " + actorAccessToken)
+86                                  .contentType(MediaType.APPLICATION_JSON)
+87                                  .content("""
+88                                          {
+89                                              "title": "제목",
+90                                              "content": "내용"
+91                                          }
+92                                          """)
+93                  )
+94                  .andDo(print());
+95
+96          resultActions
+97                  .andExpect(handler().handlerType(ApiV1PostController.class))
+98                  .andExpect(handler().methodName("write"))
+99                  .andExpect(status().isCreated());
+100     }
+101
+102     @Test
+103     @DisplayName("글 작성, with wrong apiKey cookie, with valid accessToken cookie")
+104     void t15() throws Exception {
+105         Member actor = memberService.findByUsername("user1").get();
+106         String actorAccessToken = memberService.genAccessToken(actor);
+107
+108         ResultActions resultActions = mvc
+109                 .perform(
+110                         post("/api/v1/posts")
+111                                 .cookie(
+112                                         new Cookie("apiKey", "wrong-api-key"),
+113                                         new Cookie("accessToken", actorAccessToken)
+114                                 )
+115                                 .contentType(MediaType.APPLICATION_JSON)
+116                                 .content("""
+117                                         {
+118                                             "title": "제목",
+119                                             "content": "내용"
+120                                         }
+121                                         """)
+122                 )
+123                 .andDo(print());
+124
+125         resultActions
+126                 .andExpect(handler().handlerType(ApiV1PostController.class))
+127                 .andExpect(handler().methodName("write"))
+128                 .andExpect(status().isCreated());
+129     }
+130
+```
+
+- **[7]** 테스트 요청에 쿠키를 싣기 위한 서블릿 `Cookie` import입니다(`t15`).
+- **[76~78]** 헤더 방식 테스트입니다. 이름은 참고 코드를 따라 `t14`입니다(기존 마지막 번호가 `t13`).
+- **[79]** 샘플 회원 `user1`을 DB에서 가져옵니다. 토큰을 만들 재료일 뿐이고, 요청 인증과는 관계없습니다.
+- **[80]** `user1`의 진짜 액세스 토큰을 만듭니다(`MemberService` → `AuthTokenService`).
+- **[81]** 빈 줄입니다.
+- **[82~84]** `POST /api/v1/posts`(글 작성) 요청을 만듭니다.
+- **[85]** 핵심 줄입니다. `Bearer {apiKey} {accessToken}` 형식인데 `apiKey` 자리에 DB에 없는 `wrong-api-key`를 넣습니다. 토큰은 진짜입니다.
+- **[86~92]** 제목·내용 JSON 본문입니다. 기존 `t1`과 같습니다.
+- **[93~94]** 요청 끝, 요청과 응답을 콘솔에 출력합니다.
+- **[95]** 빈 줄입니다.
+- **[96~99]** `ApiV1PostController.write`가 처리하고 **201**이면 통과입니다. `apiKey`가 틀렸는데도 성공한다는 것이 이 테스트의 요점입니다. `apiKey`로 인증했다면 `401-3`이 나왔을 것입니다.
+- **[100~101]** 메서드 끝과 빈 줄입니다.
+- **[102~106]** 쿠키 방식 테스트 `t15`입니다. [105~106]은 [79~80]과 같습니다.
+- **[107~110]** 빈 줄과 같은 글 작성 요청입니다.
+- **[111~114]** 헤더 대신 쿠키 두 개를 보냅니다. 브라우저에서 로그인한 뒤의 상황(로그인 때 두 쿠키가 생김)과 같은데, `apiKey` 쿠키만 틀린 값입니다. `Authorization` 헤더가 없으므로 `getActor()`는 쿠키에서 두 값을 읽습니다.
+- **[115~123]** 본문과 출력은 `t14`와 같습니다.
+- **[124~129]** 빈 줄과 검증입니다. 마찬가지로 201이면 통과입니다.
+- **[130]** 다음 테스트(`t7`)와 사이의 빈 줄입니다.
+
+**테스트 결과**: `./gradlew test` 전체 통과 (31개 = 커밋 001의 29개 + `t14`, `t15`). 두 새 테스트는 커밋 001 코드에서도 통과합니다(그때는 `findById`로 찾았을 뿐입니다). 이 커밋에서는 같은 결과를 DB 조회 없이 얻습니다.
+
+**직접 확인** (`bootRun` 후 Swagger `Authorize`에 `wrong-api-key {user1 로그인으로 받은 accessToken}`을 넣고 `POST /api/v1/posts` 실행, 로그의 SQL 확인)
+
+| | 전 (001) | 후 (002) |
+|---|---|---|
+| 응답 | 201, `authorName: "유저1"` | 201, `authorName: null` |
+| SQL | `select … from member m1_0 where m1_0.id=?` 다음 `insert into post` | 회원 조회 없이 바로 `insert into post` |
+| `GET /api/v1/members/me` (`Bearer user1 {토큰}`) | `name: "유저1"` | `id: 3`, `name: null`, `createDate: null` |
+| `GET /api/v1/members/me` (`Bearer user1`, 토큰 없음) | `name: "유저1"` | `name: "유저1"` (전처럼 `apiKey`로 DB 조회) |
+
+**결과 화면**
+
+전 (001): `findById`로 DB에서 찾은 회원이라 `authorName`이 `"유저1"`
+
+![002 전](docs/images/002-write-before.png)
+
+후 (002): 토큰의 `id`, `username`만으로 만든 회원이라 `authorId`는 3으로 같지만 `authorName`(닉네임)은 `null`
+
+![002 후](docs/images/002-write.png)
+
+### 확인 질문과 답
+
+- Q. 왜 `Member`에 `setId`를 `public`으로 만들지 않나요?
+  - A. `id`는 DB가 정하는 값이라 아무 데서나 바꾸면 안 됩니다. `protected`면 `Member` 같은 자식 클래스 안에서만 부를 수 있어서, "토큰으로 회원 객체를 만드는" 이 생성자 같은 특별한 경우에만 씁니다.
+- Q. 토큰으로 만든 `Member`로 글을 쓰면 DB의 `post.author_id`는 제대로 들어가나요?
+  - A. 들어갑니다. `@ManyToOne`은 저장할 때 상대 객체의 `id`만 FK로 씁니다. 결과 화면의 `authorId: 3`이 그 값입니다.
+- Q. 회원을 DB에서 지웠는데 그 회원의 액세스 토큰이 아직 만료 전이면요?
+  - A. 이제는 DB를 보지 않으므로 만료될 때까지 그 회원으로 인증됩니다. 77강에서 말한 "액세스 토큰은 일찍 폐기할 수 없다"는 성질이고, 그래서 만료 시간을 짧게 잡습니다.
+- Q. `authorName: null`은 버그인가요?
+  - A. 이 커밋의 한계입니다. 토큰에 닉네임이 없어서 생깁니다. 85강에서 작성자 이름 문제를, 87강에서 내 정보 조회 문제를 다룹니다.
