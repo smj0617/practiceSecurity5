@@ -2027,3 +2027,138 @@ if (!actor.isAdmin())             // 인가: 너는 여기 들어올 수 있니?
   - A. BCrypt가 암호화할 때마다 무작위 소금값(salt)을 섞기 때문입니다. 소금값은 결과 문자열 안(`$2a$10$` 뒤 22글자)에 함께 저장되므로, `matches`는 그 소금값을 꺼내 입력값을 같은 방식으로 다시 계산해 비교할 수 있습니다. 같은 비밀번호끼리 같은 값이 되지 않아서, 미리 계산해 둔 표(레인보우 테이블)로 한꺼번에 알아내는 공격이 통하지 않습니다.
 - Q. "비밀번호 찾기"에서 원래 비밀번호를 알려 줄 수 있나요?
   - A. 없습니다. 단방향 암호화라 서버도 원문을 모릅니다. 그래서 보통 "비밀번호 재설정"(새 비밀번호를 정하게 함)으로 처리합니다.
+
+## 커밋 012: `UsernamePasswordAuthenticationFilter` 앞에서 작동하는 커스텀 필터 추가 (105강)
+
+**변경 파일**
+
+| 파일 | 무엇이 바뀌었나 |
+|---|---|
+| `src/main/java/com/back/global/security/CustomAuthenticationFilter.java` | 새 파일. 요청마다 한 번 실행되는 필터, 지금은 요청 주소를 DEBUG 로그로만 남김 |
+| `src/main/java/com/back/global/security/SecurityConfig.java` | 필터 주입, `addFilterBefore(…, UsernamePasswordAuthenticationFilter.class)`로 시큐리티 필터 체인에 등록 |
+| `src/main/resources/application.yaml` | `com.back: DEBUG` 로그 레벨 추가 |
+
+참고 코드는 105강을 네 커밋(필터 추가 → 체인에 등록 → `System.out.println` 대신 `logger.debug` → 로그 레벨 DEBUG)으로 나눴습니다. 각각 1~3줄이고 "우리 필터를 정확한 자리에 끼운다"는 한 개념이라 하나로 합쳤습니다. 중간 단계의 `System.out.println`은 바로 다음 커밋에서 바뀌므로 최종 모습(`logger.debug`)만 남겼습니다.
+
+### 왜 추가하나
+
+- 102강에서 정리한 대로, 시큐리티는 `UsernamePasswordAuthenticationFilter` 근처에서 "인증되었는가"를 판단합니다. 그 **앞에** 우리 필터가 있어야, 나중에 `apiKey`/`accessToken`으로 알아낸 사용자를 시큐리티가 이해하는 형태로 미리 넣어 둘 수 있습니다.
+- 이번 커밋은 그 **자리만** 잡습니다. 필터는 아직 아무것도 바꾸지 않고, 정말로 모든 요청마다 그 자리에서 실행되는지 로그로 확인합니다. 실제 인증 처리는 이후 강의에서 채웁니다.
+
+### 코드 상세 설명
+
+> 줄 번호는 012 커밋 시점의 파일 기준입니다.
+
+**`CustomAuthenticationFilter.java`** (새 파일)
+
+```java
+ 1  package com.back.global.security;
+ 2
+ 3  import jakarta.servlet.FilterChain;
+ 4  import jakarta.servlet.ServletException;
+ 5  import jakarta.servlet.http.HttpServletRequest;
+ 6  import jakarta.servlet.http.HttpServletResponse;
+ 7  import lombok.RequiredArgsConstructor;
+ 8  import org.springframework.stereotype.Component;
+ 9  import org.springframework.web.filter.OncePerRequestFilter;
+10
+11  import java.io.IOException;
+12
+13  @Component
+14  @RequiredArgsConstructor
+15  public class CustomAuthenticationFilter extends OncePerRequestFilter {
+16      @Override
+17      protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain filterChain) throws ServletException, IOException {
+18          logger.debug("Processing request for " + request.getRequestURI());
+19
+20          filterChain.doFilter(request, response);
+21      }
+22  }
+```
+
+- **[1]** `SecurityConfig`와 같은 `global.security` 패키지입니다. 시큐리티 관련 코드를 한곳에 모읍니다.
+- **[3~6]** 서블릿 필터가 다루는 요청·응답·다음 필터(`FilterChain`)와 예외 타입의 import입니다.
+- **[7~9]** Lombok, 스프링 빈 등록(`@Component`), 필터의 부모 클래스 `OncePerRequestFilter`의 import입니다.
+- **[13]** 스프링 빈으로 등록합니다. 그래야 `SecurityConfig`가 주입받아 시큐리티 체인에 넣을 수 있습니다.
+- **[14]** 지금은 필드가 없지만, 다음 강의에서 `MemberService`·`Rq` 같은 것을 주입받을 자리입니다.
+- **[15]** `OncePerRequestFilter`를 상속합니다. 이름 그대로 **한 요청에 한 번만** 실행되도록 보장해 주는 필터입니다. `@Component`라서 서블릿 컨테이너 필터로도 자동 등록되고([결과 화면] 첫 줄 `configured for use`), 시큐리티 체인에도 등록되는데, 이 부모 클래스 덕분에 두 번 실행되지 않습니다(아래 로그에서 요청 하나당 한 줄).
+- **[16~17]** 필터가 할 일을 적는 메서드입니다. 요청(`request`), 응답(`response`), 그리고 "다음 필터로 넘기는 손잡이"(`filterChain`)를 받습니다.
+- **[18]** 어떤 주소의 요청이 이 필터를 지나가는지 DEBUG 레벨로 남깁니다. `logger`는 부모 클래스(`GenericFilterBean`)가 이미 만들어 둔 로거입니다. `System.out.println`과 달리 레벨로 켜고 끌 수 있고, 시간·스레드·클래스 이름이 함께 찍힙니다.
+- **[20]** **다음 필터로 요청을 넘깁니다.** 이 줄이 없으면 요청이 여기서 멈춰 컨트롤러까지 가지 못하고 빈 응답이 나갑니다(107강의 실험 2가 바로 이것). 필터는 "검사·가공 후 넘기기"가 기본입니다.
+
+**`SecurityConfig.java`**
+
+전 (011):
+
+```java
+11  import org.springframework.security.web.SecurityFilterChain;
+12
+13  @Configuration
+14  @RequiredArgsConstructor
+15  public class SecurityConfig {
+16      @Bean
+17      public PasswordEncoder passwordEncoder() {
+...
+37                  .csrf(AbstractHttpConfigurer::disable);
+38
+39          return http.build();
+```
+
+후 (012):
+
+```java
+11  import org.springframework.security.web.SecurityFilterChain;
+12  import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
+13
+14  @Configuration
+15  @RequiredArgsConstructor
+16  public class SecurityConfig {
+17      private final CustomAuthenticationFilter customAuthenticationFilter;
+18
+19      @Bean
+20      public PasswordEncoder passwordEncoder() {
+...
+40                  .csrf(AbstractHttpConfigurer::disable)
+41                  .addFilterBefore(customAuthenticationFilter, UsernamePasswordAuthenticationFilter.class);
+42
+43          return http.build();
+```
+
+- **[12]** 기준이 될 시큐리티 필터 클래스의 import입니다.
+- **[17]** 우리 필터를 주입받습니다. 커밋 010에서 미리 붙여 둔 `@RequiredArgsConstructor`가 이제 쓰입니다. **[18]** 빈 줄.
+- **[40]** 전에는 여기서 `;`로 끝났는데, 뒤에 설정을 하나 더 잇기 위해 `;`를 뺐습니다.
+- **[41]** 시큐리티 필터 체인에서 `UsernamePasswordAuthenticationFilter` **바로 앞에** 우리 필터를 끼웁니다. "인증되었나"를 판단하는 필터보다 먼저 실행되게 하려는 것입니다.
+
+**`application.yaml`**
+
+전 (011):
+
+```yaml
+23  logging:
+24    level:
+25      org.hibernate.orm.jdbc.bind: TRACE
+```
+
+후 (012):
+
+```yaml
+23  logging:
+24    level:
+25      com.back: DEBUG
+26      org.hibernate.orm.jdbc.bind: TRACE
+```
+
+- **[25]** `com.back` 패키지와 그 아래 모든 클래스의 로그 레벨을 DEBUG로 낮춥니다. 스프링 부트 기본 레벨은 INFO라서, 이 줄이 없으면 [18]의 `logger.debug`는 찍히지 않습니다. 반대로 운영에서는 이 줄을 빼거나 INFO로 올려 디버그 로그를 끌 수 있습니다(`System.out.println`으로는 못 하는 일).
+
+**테스트 결과**: `./gradlew test` 전체 통과 (39개, 개수 그대로). 필터가 요청을 그대로 다음으로 넘기므로 동작은 바뀌지 않습니다.
+
+**결과 화면**: API 응답은 그대로라 Swagger 대신 서버 콘솔 로그를 캡처했습니다. 서버를 띄우고 `GET /api/v1/posts`, `GET /api/v1/posts/1`을 보낸 뒤 `CustomAuthenticationFilter` 줄만 추렸습니다. 요청마다 딱 한 줄씩 찍힙니다.
+
+![012 필터 로그](docs/images/012-filter-log.png)
+
+### 확인 질문과 답
+
+- Q. [20] `filterChain.doFilter(...)`를 지우면 어떻게 되나요?
+  - A. 요청이 우리 필터에서 멈춥니다. 뒤의 시큐리티 필터도, 컨트롤러도 실행되지 않고 아무 내용 없는 200 응답이 나갑니다. 필터는 막을 이유가 없으면 반드시 다음으로 넘겨야 합니다.
+- Q. `addFilterBefore`를 빼면 이 필터는 실행되지 않나요?
+  - A. 실행은 됩니다. `@Component`라서 서블릿 필터로 자동 등록되기 때문입니다. 다만 그때는 시큐리티 필터 체인 **밖에서**, 시큐리티와 상관없는 순서로 실행됩니다. "시큐리티가 인증을 판단하기 직전"이라는 정확한 자리를 보장하려고 `addFilterBefore`로 체인 안에 넣습니다.
