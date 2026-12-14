@@ -1748,3 +1748,282 @@ if (!actor.isAdmin())             // 인가: 너는 여기 들어올 수 있니?
   - A. 지금은 그렇습니다. 이 커밋의 목표는 "시큐리티가 들어와도 기존 기능이 그대로 돌아가는 상태"를 만드는 것입니다. 관리자 API 검사도 여전히 각 메서드의 `isAdmin()`이 합니다. 우리 인증을 시큐리티에 연결한 뒤에 [21]을 좁혀 갑니다.
 - Q. CSRF를 끄면 위험하지 않나요?
   - A. CSRF는 "브라우저가 자동으로 붙여 보내는 쿠키"를 악용하는 공격입니다. `Authorization` 헤더는 브라우저가 자동으로 붙이지 않고, 쿠키는 `SameSite=Lax`(기본값)라서 다른 사이트에서 보낸 POST에는 실리지 않습니다. 상태를 바꾸는 요청을 GET으로 만들지 않는다는 전제에서, REST API는 CSRF 토큰 없이도 안전합니다(98강).
+
+## 커밋 011: 비밀번호를 BCrypt로 암호화해서 저장 (98~104강)
+
+**변경 파일**
+
+| 파일 | 무엇이 바뀌었나 |
+|---|---|
+| `src/main/java/com/back/global/security/SecurityConfig.java` | `PasswordEncoder` 빈(`BCryptPasswordEncoder`) 등록 |
+| `src/main/java/com/back/domain/member/member/service/MemberService.java` | 가입할 때 비밀번호 암호화, `checkPassword()` 추가 |
+| `src/main/java/com/back/domain/member/member/controller/ApiV1MemberController.java` | 로그인 비밀번호 비교를 `memberService.checkPassword()`로 |
+| `src/test/java/com/back/domain/member/member/controller/ApiV1MemberControllerTest.java` | `t1`에 암호화 저장 확인 2줄, `t7` 비밀번호 불일치 테스트 추가 |
+
+- 98~103강은 개념만 있는 강의라 아래 메모로 남깁니다.
+- 참고 코드는 `checkPassword()`의 오류 코드를 `401-1`로 바꿨습니다. 그런데 `401-1`은 바로 위의 "존재하지 않는 아이디입니다."와 같은 코드라, 원래 코드(`401-2`)를 그대로 썼습니다.
+- 테스트 2가지(암호화 저장 확인, 비밀번호 불일치)는 참고 코드에 없지만 이번 변경을 확인하려고 추가했습니다.
+
+### 98강 메모: REST API에서 CSRF 방어를 안 해도 되는 이유, 쿠키의 SameSite
+
+- CSRF는 "다른 사이트가 사용자의 브라우저를 시켜, 자동으로 붙는 쿠키와 함께 우리 서버에 요청을 보내게 하는" 공격입니다.
+- 쿠키의 `SameSite` 속성이 그 "자동으로 붙는" 범위를 정합니다.
+
+| 옵션 | 쿠키가 전송되는 경우 | 보안성 |
+|---|---|---|
+| `None` | 다른 사이트에서 보낸 요청에도 전송(HTTPS 필수) | 낮음 |
+| `Lax` | 같은 사이트 + 다른 사이트에서의 링크 이동·GET 폼 | 보통 |
+| `Strict` | 같은 사이트에서만 | 높음 |
+
+- 2020년 이후 대부분의 브라우저는 따로 정하지 않으면 `Lax`입니다. 그래서 다른 사이트에서 보낸 POST·PUT·DELETE에는 쿠키가 실리지 않습니다.
+- 전제: 상태를 바꾸는 요청(글 작성·삭제, 회원정보 변경)은 GET으로 만들지 않고, CORS로 허용할 출처를 엄격히 관리합니다.
+- 인증 정보 저장 방식(둘 다 CSRF에 안전):
+  - 프론트·백 도메인을 맞출 수 있으면(`www.slog.gg`, `api.slog.gg`): 쿠키(`HttpOnly`, `SameSite=Lax`). fetch에 `credentials: "include"`가 필요합니다(쿠키 기준으로는 같은 사이트지만 Origin 기준으로는 다른 출처라서).
+  - 그 밖의 경우: `localStorage`에 두고 `Authorization` 헤더에 직접 넣습니다. 브라우저가 자동으로 붙이지 않으니 CSRF가 성립하지 않습니다.
+
+### 99강 메모: 시큐리티가 잘 작동하는 미래의 모습
+
+- 지금: 요청 → `ApiV1AdmPostController.count()` 실행 → 그 안에서 인증(`rq.getActor()`)·인가(`isAdmin()`).
+- 바라는 모습: 요청 → **스프링 시큐리티가 인증·인가** → 통과한 요청만 `count()` 실행. 그러면 컨트롤러에서 `Rq` 주입과 검사 4줄이 사라지고 `postService.count()`만 남습니다.
+- 그런데 시큐리티는 다음을 모릅니다.
+  - DB(JPA, `Member` 엔티티·리포지터리)
+  - JWT(`accessToken`), `apiKey`(리프레시 토큰 역할), 그리고 둘을 같이 쓴다는 것
+  - `Authorization` 헤더와 쿠키를 둘 다 받는다는 것
+
+### 100강 메모: 시큐리티는 액션 메서드보다 먼저 작동한다
+
+- **필터(Filter)**: 요청이 서버에 도착하면 가장 먼저 요청을 가로채 검사·가공합니다(학교 정문 경비). 시큐리티의 인증·인가가 여기서 일어납니다.
+- **인터셉터(Interceptor)**: 필터 다음, 컨트롤러 직전에 한 번 더 확인합니다(교실 앞 선생님).
+- 그래서 권한이 없으면 액션 메서드는 **아예 실행되지 않고** 바로 거절됩니다. 커밋 010에서 의존성만 넣었을 때 테스트가 `No handler`로 실패한 이유입니다.
+
+### 101강 메모: 시큐리티에 우리가 맞춰야 한다
+
+- 시큐리티는 보안을 위해 자기 방식대로 움직입니다. 시큐리티를 우리 방식으로 바꾸려 하기보다, **우리 인증 결과를 시큐리티가 알아듣는 형태로 넘겨 주는** 쪽으로 작업합니다.
+
+### 102강 메모: 인증 여부를 최종 판단하는 필터가 있다
+
+- 시큐리티의 많은 필터 중 `UsernamePasswordAuthenticationFilter` 근처에서 "인증되었는가"를 판단합니다.
+- 그 **앞에** 우리가 만든 필터를 끼워 넣어, `apiKey`/`accessToken`으로 알아낸 사용자를 시큐리티가 이해하는 형태로 바꿔 둡니다. 그래야 뒤의 필터들이 올바르게 판단합니다.
+- 흐름: 요청 → 시큐리티 시작 → **우리 필터**(JWT·apiKey → 시큐리티용 인증 정보) → 인증 → 인가 → 컨트롤러.
+
+### 103강 메모: 타임리프보다 REST API에서 시큐리티 작업이 많은 이유
+
+- 타임리프 같은 서버 렌더링 사이트는 폼 로그인·세션·쿠키라는 시큐리티 기본 방식 그대로라, 설정만으로 대부분 해결됩니다.
+- REST API + JWT는 세션 대신 토큰을 헤더로 주고받습니다. 시큐리티 기본 동작과 달라서, 필터를 만들고 인증 객체를 직접 만들어 주는 추가 작업이 필요합니다.
+
+### 왜 바꾸나 (104강)
+
+- 지금은 DB의 `password` 컬럼에 `1234`가 **그대로** 들어 있습니다. 암호화해서 저장해야 하는 이유:
+  1. DB가 해킹당해도 비밀번호 원문이 새지 않습니다(사람들은 여러 사이트에 같은 비밀번호를 씁니다).
+  2. 내부 직원·개발자도 원문을 볼 수 없습니다.
+  3. 법(개인정보 보호 관련)으로 정해져 있습니다.
+- **되돌릴 수 없는(단방향) 암호화**를 씁니다. 저장된 값에서 원래 비밀번호를 알아낼 수 없고, 로그인할 때는 입력값을 같은 방식으로 검사해 저장값과 맞는지만 확인합니다.
+- 시큐리티 의존성에 들어 있는 `BCryptPasswordEncoder`를 씁니다. BCrypt는 같은 비밀번호라도 매번 다른 소금값(salt)을 섞어서 결과가 달라지고, 일부러 느리게 계산해 무차별 대입을 어렵게 합니다.
+
+### 코드 상세 설명
+
+> 줄 번호는 011 커밋 시점의 파일 기준입니다.
+
+**`SecurityConfig.java`**
+
+전 (010):
+
+```java
+ 8  import org.springframework.security.config.annotation.web.configurers.HeadersConfigurer;
+ 9  import org.springframework.security.web.SecurityFilterChain;
+10
+11  @Configuration
+12  @RequiredArgsConstructor
+13  public class SecurityConfig {
+14      @Bean
+15      public SecurityFilterChain filterChain(HttpSecurity http) {
+```
+
+후 (011):
+
+```java
+ 8  import org.springframework.security.config.annotation.web.configurers.HeadersConfigurer;
+ 9  import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+10  import org.springframework.security.crypto.password.PasswordEncoder;
+11  import org.springframework.security.web.SecurityFilterChain;
+12
+13  @Configuration
+14  @RequiredArgsConstructor
+15  public class SecurityConfig {
+16      @Bean
+17      public PasswordEncoder passwordEncoder() {
+18          return new BCryptPasswordEncoder();
+19      }
+20
+21      @Bean
+22      public SecurityFilterChain filterChain(HttpSecurity http) {
+```
+
+- **[9~10]** BCrypt 구현체와 그 인터페이스 `PasswordEncoder`의 import입니다. 두 줄 늘어서 아래가 2씩 밀렸습니다.
+- **[16~19]** `PasswordEncoder` 빈을 등록합니다. 반환 타입을 인터페이스로 두어, 쓰는 쪽(`MemberService`)은 "비밀번호 암호화 도구"만 알고 BCrypt인지는 모르게 합니다. 나중에 알고리즘을 바꿔도 이 메서드만 고치면 됩니다.
+- **[20]** 빈 줄입니다. 그 아래 `filterChain`은 위치만 밀렸고 내용은 그대로입니다(전 [14~] → 후 [21~]).
+
+**`MemberService.java`**
+
+전 (010):
+
+```java
+ 6  import lombok.RequiredArgsConstructor;
+ 7  import org.springframework.stereotype.Service;
+...
+15  public class MemberService {
+16      private final AuthTokenService authTokenService;
+17      private final MemberRepository memberRepository;
+...
+23      public Member join(String username, String password, String nickname) {
+24          findByUsername(username)
+25                  .ifPresent(_ -> {
+26                      throw new ServiceException("409-1", "이미 존재하는 아이디입니다.");
+27                  });
+28
+29          Member member = new Member(username, password, nickname);
+30
+31          return memberRepository.save(member);
+32      }
+33
+34      public Optional<Member> findByUsername(String username) {
+```
+
+후 (011):
+
+```java
+ 6  import lombok.RequiredArgsConstructor;
+ 7  import org.springframework.security.crypto.password.PasswordEncoder;
+ 8  import org.springframework.stereotype.Service;
+...
+16  public class MemberService {
+17      private final AuthTokenService authTokenService;
+18      private final PasswordEncoder passwordEncoder;
+19
+20      private final MemberRepository memberRepository;
+...
+26      public Member join(String username, String password, String nickname) {
+27          findByUsername(username)
+28                  .ifPresent(_ -> {
+29                      throw new ServiceException("409-1", "이미 존재하는 아이디입니다.");
+30                  });
+31
+32          password = passwordEncoder.encode(password);
+33
+34          Member member = new Member(username, password, nickname);
+35
+36          return memberRepository.save(member);
+37      }
+38
+39      public void checkPassword(Member member, String password) {
+40          if (!passwordEncoder.matches(password, member.getPassword()))
+41              throw new ServiceException("401-2", "비밀번호가 일치하지 않습니다.");
+42      }
+43
+44      public Optional<Member> findByUsername(String username) {
+```
+
+- **[7]** `PasswordEncoder` import입니다.
+- **[18]** `SecurityConfig`에서 등록한 빈을 생성자 주입으로 받습니다. **[19]** 빈 줄로 "도구들"과 리포지터리를 구분합니다(참고 코드 그대로).
+- **[32]** 가입할 때 비밀번호를 암호화한 값으로 바꿉니다. 엔티티를 만들기 **전에** 바꾸므로 DB에는 처음부터 암호화된 값만 들어갑니다. 가입은 모두 이 메서드를 거치므로(초기 데이터 `BaseInitData` 포함) 한 곳만 고치면 됩니다.
+- **[34~36]** 그대로입니다(전 [29~31]).
+- **[39~42]** 비밀번호 확인을 서비스로 옮깁니다. 암호화된 값은 `equals`로 비교할 수 없습니다(같은 `1234`도 암호화할 때마다 결과가 다름). `matches(입력값, 저장값)`가 저장값 안의 소금값으로 입력값을 다시 계산해 비교합니다. 틀리면 기존과 같은 `401-2`를 던집니다.
+
+**`ApiV1MemberController.java`**
+
+전 (010):
+
+```java
+89          if (!member.getPassword().equals(reqBody.password()))
+90              throw new ServiceException("401-2", "비밀번호가 일치하지 않습니다.");
+```
+
+후 (011):
+
+```java
+89          memberService.checkPassword(
+90                  member,
+91                  reqBody.password()
+92          );
+```
+
+- **[89~92]** 컨트롤러가 비밀번호를 직접 `equals`로 비교하던 2줄을 서비스 호출로 바꿨습니다. 저장값이 암호화되어 있어 `equals`는 항상 실패하고, "어떻게 비교하는지"(암호화 방식)는 서비스가 알아야 할 일이기 때문입니다. 틀리면 서비스가 예외를 던지므로 다음 줄로 넘어가지 않습니다.
+
+**`ApiV1MemberControllerTest.java`**
+
+전 (010):
+
+```java
+33      @Autowired
+34      private MockMvc mvc;
+...
+64                  .andExpect(jsonPath("$.data.name").value(member.getName()));
+65      }
+```
+
+후 (011):
+
+```java
+13  import org.springframework.security.crypto.password.PasswordEncoder;
+...
+33      @Autowired
+34      private MockMvc mvc;
+35      @Autowired
+36      private PasswordEncoder passwordEncoder;
+...
+67                  .andExpect(jsonPath("$.data.name").value(member.getName()));
+68
+69          assertThat(member.getPassword()).isNotEqualTo("1234");
+70          assertThat(passwordEncoder.matches("1234", member.getPassword())).isTrue();
+71      }
+```
+
+- **[13], [35~36]** 테스트에서도 같은 `PasswordEncoder` 빈을 받아 씁니다. 세 줄이 늘어 아래가 3씩 밀렸습니다.
+- **[69]** 가입한 회원의 저장된 비밀번호가 입력한 `1234` 그대로가 **아님**을 확인합니다(암호화되었는가).
+- **[70]** 그래도 `matches`로는 `1234`와 맞는다고 나오는지 확인합니다(올바르게 암호화되었는가).
+
+새 테스트 `t7`:
+
+```java
+235      @Test
+236      @DisplayName("로그인, 비밀번호 불일치")
+237      void t7() throws Exception {
+238          ResultActions resultActions = mvc
+239                  .perform(
+240                          post("/api/v1/members/login")
+241                                  .contentType(MediaType.APPLICATION_JSON)
+242                                  .content("""
+243                                          {
+244                                              "username": "user1",
+245                                              "password": "wrong-password"
+246                                          }
+247                                          """.stripIndent())
+248                  )
+249                  .andDo(print());
+250
+251          resultActions
+252                  .andExpect(handler().handlerType(ApiV1MemberController.class))
+253                  .andExpect(handler().methodName("login"))
+254                  .andExpect(status().isUnauthorized())
+255                  .andExpect(jsonPath("$.resultCode").value("401-2"))
+256                  .andExpect(jsonPath("$.msg").value("비밀번호가 일치하지 않습니다."));
+257      }
+```
+
+- **[240~247]** `user1`로, 틀린 비밀번호로 로그인합니다.
+- **[252~256]** `login`이 처리했고, 401·`401-2`·"비밀번호가 일치하지 않습니다."인지 확인합니다. `t2`(올바른 비밀번호 로그인)는 그대로 통과하므로, 맞는 비밀번호는 통과·틀린 비밀번호는 거절이 둘 다 확인됩니다.
+
+**테스트 결과**: `./gradlew test` 전체 통과 (39개, `t7` 1개 늘어남).
+
+**개발 DB 주의**: 개발용 DB 파일(`db_dev.mv.db`, git에서 제외됨)에는 이전 실행 때 넣은 평문 `1234`가 남아 있어서, 이 커밋부터는 로그인이 실패합니다. 초기 데이터는 회원이 하나도 없을 때만 만들어지므로, `db_dev.mv.db`를 지우고 다시 실행해야 암호화된 초기 데이터가 들어갑니다.
+
+**결과 화면**: `db_dev.mv.db`를 지우고 실행한 뒤 `/h2-console`에서 `SELECT ID, USERNAME, PASSWORD FROM MEMBER` 실행. 모든 비밀번호가 `$2a$10$…`(BCrypt, 비용 10) 형태이고, 다섯 명 모두 원래 `1234`인데 값이 전부 다릅니다(소금값). 이 상태에서 `user1`/`1234` 로그인은 200, 틀린 비밀번호는 401이었습니다.
+
+![011 h2 member](docs/images/011-h2-member.png)
+
+### 확인 질문과 답
+
+- Q. 다섯 명 모두 비밀번호가 `1234`인데 왜 저장값이 다 다른가요?
+  - A. BCrypt가 암호화할 때마다 무작위 소금값(salt)을 섞기 때문입니다. 소금값은 결과 문자열 안(`$2a$10$` 뒤 22글자)에 함께 저장되므로, `matches`는 그 소금값을 꺼내 입력값을 같은 방식으로 다시 계산해 비교할 수 있습니다. 같은 비밀번호끼리 같은 값이 되지 않아서, 미리 계산해 둔 표(레인보우 테이블)로 한꺼번에 알아내는 공격이 통하지 않습니다.
+- Q. "비밀번호 찾기"에서 원래 비밀번호를 알려 줄 수 있나요?
+  - A. 없습니다. 단방향 암호화라 서버도 원문을 모릅니다. 그래서 보통 "비밀번호 재설정"(새 비밀번호를 정하게 함)으로 처리합니다.
