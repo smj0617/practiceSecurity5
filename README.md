@@ -1437,3 +1437,163 @@ if (!actor.isAdmin())             // 인가: 너는 여기 들어올 수 있니?
   - A. 아닙니다. [31] `rq.getActor()`에서 먼저 막혀 401(`401-1 로그인 후 이용해주세요.`)입니다. "누구인지 모름"은 401, "누구인지는 알지만 권한 없음"은 403입니다.
 - Q. 이름이 `admin`인 회원을 새로 가입하면 관리자가 되나요?
   - A. `username`이 `unique`라서 이미 있는 `admin`으로는 가입할 수 없습니다. 다만 "아이디가 곧 권한"인 방식은 임시 방법이고, 실제 서비스에서는 역할 정보를 따로 둡니다.
+
+## 커밋 009: 관리자용 게시물 통계 API `GET /api/v1/adm/posts/count` (94강)
+
+**변경 파일**
+
+| 파일 | 무엇이 바뀌었나 |
+|---|---|
+| `src/main/java/com/back/domain/post/post/controller/ApiV1AdmPostController.java` | 새 파일. 관리자용 글 컨트롤러, `count()`가 전체 글 수를 `{"all": N}`으로 응답, 관리자 권한 검사 |
+| `src/test/java/com/back/domain/post/post/controller/ApiV1AdmPostControllerTest.java` | 새 파일. `t1`(admin → 200, 글 수), `t2`(user1 → 403) |
+
+참고 코드는 94강을 세 커밋(테스트 → 구현 → 관리자 권한 검사 추가)으로 나눴습니다. 테스트만 있는 커밋과 권한 검사 몇 줄짜리 커밋을 구현과 합쳤습니다. `t2`(권한 없음 테스트)는 참고 코드에 없지만, 커밋 008과 같은 방식으로 권한 검사를 확인하려고 추가했습니다.
+
+### 왜 추가하나
+
+- 관리자 화면에는 "글이 모두 몇 개인지" 같은 통계가 필요합니다. 일반 회원용 글 API(`/api/v1/posts`)와 섞지 않고, 관리자용 주소(`/api/v1/adm/posts`) 아래에 따로 컨트롤러를 둡니다(회원 쪽 `ApiV1AdmMemberController`와 같은 구조).
+- 응답을 숫자 하나(`3`)가 아니라 `{"all": 3}` 객체로 줍니다. 나중에 "오늘 쓴 글 수" 같은 통계를 필드만 추가해서 늘릴 수 있습니다.
+- 관리자용이므로 커밋 008처럼 메서드 맨 앞에서 인증(`rq.getActor()`)과 인가(`isAdmin()`)를 합니다.
+
+### 코드 상세 설명
+
+> 줄 번호는 009 커밋 시점의 파일 기준입니다. 두 파일 모두 새 파일이라 전 코드는 없습니다.
+
+**`ApiV1AdmPostController.java`** (새 파일)
+
+```java
+ 1  package com.back.domain.post.post.controller;
+ 2
+ 3  import com.back.domain.member.member.entity.Member;
+ 4  import com.back.domain.post.post.service.PostService;
+ 5  import com.back.global.exception.ServiceException;
+ 6  import com.back.global.rq.Rq;
+ 7  import io.swagger.v3.oas.annotations.security.SecurityRequirement;
+ 8  import io.swagger.v3.oas.annotations.tags.Tag;
+ 9  import lombok.RequiredArgsConstructor;
+10  import org.springframework.transaction.annotation.Transactional;
+11  import org.springframework.web.bind.annotation.GetMapping;
+12  import org.springframework.web.bind.annotation.RequestMapping;
+13  import org.springframework.web.bind.annotation.RestController;
+14
+15  @RestController
+16  @RequestMapping("/api/v1/adm/posts")
+17  @RequiredArgsConstructor
+18  @Tag(name = "ApiV1AdmPostController", description = "관리자용 API 글 컨트롤러")
+19  @SecurityRequirement(name = "bearerAuth")
+20  public class ApiV1AdmPostController {
+21      private final PostService postService;
+22      private final Rq rq;
+23
+24      public record AdmPostCountResBody(
+25              long all
+26      ) {
+27      }
+28
+29      @GetMapping("/count")
+30      @Transactional(readOnly = true)
+31      public AdmPostCountResBody count() {
+32          Member actor = rq.getActor();
+33
+34          if (!actor.isAdmin())
+35              throw new ServiceException("403-1", "권한이 없습니다.");
+36
+37          return new AdmPostCountResBody(
+38                  postService.count()
+39          );
+40      }
+41  }
+```
+
+- **[1]** 글 컨트롤러들과 같은 패키지입니다.
+- **[3~13]** 권한 검사에 쓰는 `Member`·`ServiceException`·`Rq`, 글 수를 셀 `PostService`, 스프링·Swagger·Lombok 애너테이션의 import입니다.
+- **[15]** JSON을 응답하는 컨트롤러입니다.
+- **[16]** 이 클래스의 모든 주소 앞에 `/api/v1/adm/posts`가 붙습니다. `adm`이 들어가 관리자용임이 주소에서 보입니다.
+- **[17]** `final` 필드([21~22])를 받는 생성자를 Lombok이 만들어 줍니다(생성자 주입).
+- **[18]** Swagger 화면에서 이 컨트롤러를 묶을 이름과 설명입니다.
+- **[19]** Swagger의 `Authorize`에 넣은 토큰을 이 컨트롤러 요청에 붙이게 합니다.
+- **[21]** 글 수를 세는 서비스입니다. `PostService.count()`는 이미 있습니다(`postRepository.count()`).
+- **[22]** 누가 요청했는지 알아낼 `Rq`입니다.
+- **[24~27]** 응답 모양을 정하는 record입니다. 필드 `all` 하나라서 `{"all": 3}`으로 바뀝니다. 컨트롤러 안에 두어 이 API 전용임을 드러냅니다.
+- **[29]** `GET /api/v1/adm/posts/count`입니다.
+- **[30]** 세기만 하므로 읽기 전용 트랜잭션입니다.
+- **[32]** 인증: 로그인 안 했으면 401입니다.
+- **[34~35]** 인가: 관리자가 아니면 403입니다(커밋 008과 같은 4줄).
+- **[37~39]** 전체 글 수를 record에 담아 돌려줍니다. 조회 API라 `RsData`로 감싸지 않습니다(91강 방식).
+- **[40~41]** 메서드 끝, 클래스 끝입니다.
+
+**`ApiV1AdmPostControllerTest.java`** (새 파일)
+
+```java
+24  public class ApiV1AdmPostControllerTest {
+25      @Autowired
+26      private MockMvc mvc;
+27
+28      @Autowired
+29      private PostService postService;
+30
+31      @Autowired
+32      private MemberService memberService;
+33
+34      @Test
+35      @DisplayName("count")
+36      void t1() throws Exception {
+37          Member actor = memberService.findByUsername("admin").get();
+38          String actorApiKey = actor.getApiKey();
+39
+40          ResultActions resultActions = mvc
+41                  .perform(
+42                          get("/api/v1/adm/posts/count")
+43                                  .header("Authorization", "Bearer " + actorApiKey)
+44                  )
+45                  .andDo(print());
+46
+47          resultActions
+48                  .andExpect(handler().handlerType(ApiV1AdmPostController.class))
+49                  .andExpect(handler().methodName("count"))
+50                  .andExpect(status().isOk())
+51                  .andExpect(jsonPath("$.all").value(postService.count()));
+52      }
+53
+54      @Test
+55      @DisplayName("count, without permission")
+56      void t2() throws Exception {
+57          Member actor = memberService.findByUsername("user1").get();
+58          String actorApiKey = actor.getApiKey();
+...
+67          resultActions
+68                  .andExpect(handler().handlerType(ApiV1AdmPostController.class))
+69                  .andExpect(handler().methodName("count"))
+70                  .andExpect(status().isForbidden())
+71                  .andExpect(jsonPath("$.resultCode").value("403-1"))
+72                  .andExpect(jsonPath("$.msg").value("권한이 없습니다."));
+73      }
+74  }
+```
+
+- **[1~23]** 패키지, import, 클래스 애너테이션은 다른 컨트롤러 테스트와 같습니다(`test` 프로필, 스프링 전체 띄움, `MockMvc` 자동 설정, 테스트마다 롤백).
+- **[25~32]** 요청을 보낼 `MockMvc`, 정답(글 수)을 구할 `PostService`, 요청자 `apiKey`를 구할 `MemberService`를 주입받습니다.
+- **[37~38]** 관리자 `admin`의 `apiKey`를 준비합니다.
+- **[42~43]** `GET /api/v1/adm/posts/count`를 `admin` 인증으로 보냅니다.
+- **[48~50]** `count` 메서드가 처리했고 200인지 확인합니다.
+- **[51]** 응답의 `all`이 DB의 실제 글 수와 같은지 확인합니다. 숫자를 하드코딩하지 않아서 초기 데이터가 바뀌어도 깨지지 않습니다.
+- **[54~73]** `t2`: 일반 회원 `user1`로 같은 요청을 보내 403, `403-1`, "권한이 없습니다."를 확인합니다([60~65]는 `t1`의 요청 부분과 같고 사람만 다릅니다).
+
+**테스트 결과**: `./gradlew test` 전체 통과 (38개, 새 테스트 2개).
+
+**결과 화면**: Swagger `Authorize`에 `{아이디} {액세스 토큰}`을 넣고 `GET /api/v1/adm/posts/count` 실행
+
+`user1`: 403 `권한이 없습니다.`
+
+![009 user1](docs/images/009-post-count-user1.png)
+
+`admin`: 200 `{"all": 3}`
+
+![009 admin](docs/images/009-post-count-admin.png)
+
+### 확인 질문과 답
+
+- Q. 왜 `long` 하나를 그대로 돌려주지 않고 record로 감싸나요?
+  - A. 숫자만 주면 응답이 `3`이 되어 무엇의 개수인지 알 수 없고, 다른 통계를 더할 자리도 없습니다. `{"all": 3}`이면 이름이 붙고, 필드를 추가해도 기존 클라이언트가 깨지지 않습니다.
+- Q. 관리자 API가 세 개가 되었는데, 권한 검사 코드는 몇 번 반복되나요?
+  - A. 세 번(회원 다건·단건, 글 수)입니다. 메서드마다 같은 4줄을 쓰는 방식이라 API가 늘수록 빠뜨릴 위험도 커집니다. 이 문제가 뒤에서 스프링 시큐리티로 넘어가는 이유 중 하나입니다.
