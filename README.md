@@ -1597,3 +1597,154 @@ if (!actor.isAdmin())             // 인가: 너는 여기 들어올 수 있니?
   - A. 숫자만 주면 응답이 `3`이 되어 무엇의 개수인지 알 수 없고, 다른 통계를 더할 자리도 없습니다. `{"all": 3}`이면 이름이 붙고, 필드를 추가해도 기존 클라이언트가 깨지지 않습니다.
 - Q. 관리자 API가 세 개가 되었는데, 권한 검사 코드는 몇 번 반복되나요?
   - A. 세 번(회원 다건·단건, 글 수)입니다. 메서드마다 같은 4줄을 쓰는 방식이라 API가 늘수록 빠뜨릴 위험도 커집니다. 이 문제가 뒤에서 스프링 시큐리티로 넘어가는 이유 중 하나입니다.
+
+## 커밋 010: 스프링 시큐리티 도입, 모든 요청 허용·h2-console 허용·CSRF 비활성화 (95~97강)
+
+**변경 파일**
+
+| 파일 | 무엇이 바뀌었나 |
+|---|---|
+| `build.gradle.kts` | `spring-boot-starter-security`, `spring-boot-starter-security-test` 의존성 2줄 |
+| `src/main/java/com/back/global/security/SecurityConfig.java` | 새 파일. 모든 요청 허용, h2-console iframe 허용, CSRF 비활성화 |
+
+- 96강 참고 코드는 의존성 2줄만 추가한 커밋입니다. 그 상태로는 테스트 38개 중 34개가 깨지고(아래 메모), 내용도 한두 줄이라 진행 규칙대로 97강 설정과 합쳤습니다.
+- 95강은 개념만 있는 강의라 아래 메모로 남깁니다.
+
+### 95강 메모: 입구컷은 빠를수록 좋다
+
+- "입구컷" = 요청을 처리하기 전에, 될 수 없는 요청을 맨 앞에서 끊어 내는 것입니다.
+- 커밋 008·009에서 관리자 API 맨 앞에 `rq.getActor()` → `isAdmin()` 검사를 넣은 것이 입구컷입니다. 맨 앞에서 끊었기 때문에 그 아래 코드는 "관리자가 요청했다"는 전제 위에서 간단하게 쓸 수 있습니다.
+- 검사가 뒤로 갈수록, 앞에서 이미 한 일(조회, 계산)을 버리게 되고 "여기까지 왔으면 누구지?"를 계속 신경 써야 합니다.
+- 더 앞으로 당기면 컨트롤러에 오기 전(필터)에서 끊을 수 있습니다. 이것이 스프링 시큐리티가 하는 일입니다.
+
+### 96강 메모: 스프링 시큐리티는 우리 인증 방식을 모른다
+
+- 스프링 시큐리티는 "누가 로그인했는지 확인(인증)하고, 무엇을 할 수 있는지 정하는(인가)" 일을 **필터**에서 대신 해 주는 프레임워크입니다.
+- 의존성만 넣고 아무 설정도 하지 않으면 기본 설정으로 동작합니다.
+  - **모든 요청은 로그인한 사용자만** 쓸 수 있습니다.
+  - 자체 사용자(`user` + 실행할 때마다 콘솔에 찍히는 비밀번호)와 기본 로그인 페이지(`/login`)를 씁니다.
+  - 우리의 `apiKey`/`accessToken` 인증은 전혀 모릅니다. 그래서 올바른 헤더를 보내도 막습니다("독단적으로 작동").
+- 실제로 의존성만 넣고 확인한 결과:
+  - `./gradlew test`: 38개 중 34개 실패. 33개가 `No handler`, 즉 요청이 컨트롤러에 **도착하기도 전에** 필터에서 막혔습니다(나머지 1개는 `NoSuchElementException`. 요청이 막혀 처리되지 않았으니, 테스트가 뒤에서 찾는 데이터가 없었습니다).
+  - `GET /api/v1/posts` → 401, Swagger 화면(`/swagger-ui/index.html`) → `/login`으로 이동.
+- 직접 구현 vs 스프링 시큐리티:
+
+| 구분 | 직접 구현(지금까지) | 스프링 시큐리티 |
+|---|---|---|
+| 권한 검사 위치 | 각 컨트롤러 메서드의 `if` | 필터, 설정, 애너테이션(`@PreAuthorize` 등) |
+| 방식 | 코드로 직접 처리 | 설정으로 선언(선언적) |
+| 유지보수 | 바꿀 때 여러 곳 수정 | 설정 한곳 수정 |
+| 일관성 | 개발자마다 다를 수 있음 | 프레임워크가 보장 |
+
+### 왜 바꾸나 (97강)
+
+- 시큐리티를 쓰기로 했지만, 아직 우리 인증 방식을 시큐리티에 알려 주지 않았습니다. 그래서 일단 **시큐리티가 아무것도 막지 않게** 설정해 이전처럼 돌아가게 합니다. 인증 연결은 이후 강의에서 합니다.
+- 함께 h2-console이 시큐리티 기본 보안 헤더 때문에 깨지지 않게 하고, REST API라서 필요 없는 CSRF 방어를 끕니다.
+
+### 코드 상세 설명
+
+> 줄 번호는 010 커밋 시점의 파일 기준입니다.
+
+**`build.gradle.kts`**
+
+전 (009):
+
+```kotlin
+25  	implementation("org.springframework.boot:spring-boot-starter-webmvc")
+26  	implementation("org.springdoc:springdoc-openapi-starter-webmvc-ui:3.2.0")
+...
+36  	testImplementation("org.springframework.boot:spring-boot-starter-webmvc-test")
+37  	testCompileOnly("org.projectlombok:lombok")
+```
+
+후 (010):
+
+```kotlin
+25  	implementation("org.springframework.boot:spring-boot-starter-webmvc")
+26  	implementation("org.springframework.boot:spring-boot-starter-security")
+27  	implementation("org.springdoc:springdoc-openapi-starter-webmvc-ui:3.2.0")
+...
+37  	testImplementation("org.springframework.boot:spring-boot-starter-webmvc-test")
+38  	testImplementation("org.springframework.boot:spring-boot-starter-security-test")
+39  	testCompileOnly("org.projectlombok:lombok")
+```
+
+- **[26]** 스프링 시큐리티 스타터입니다. 이 한 줄로 시큐리티 필터들이 모든 요청 앞에 자동으로 끼어듭니다.
+- **[38]** 테스트에서 시큐리티를 다루는 도구(예: 가짜 로그인 사용자 `@WithMockUser`)입니다. 지금은 쓰지 않지만 참고 코드대로 함께 넣습니다.
+- 아래 줄들은 한 줄씩 밀렸을 뿐 그대로입니다.
+
+**`SecurityConfig.java`** (새 파일)
+
+```java
+ 1  package com.back.global.security;
+ 2
+ 3  import lombok.RequiredArgsConstructor;
+ 4  import org.springframework.context.annotation.Bean;
+ 5  import org.springframework.context.annotation.Configuration;
+ 6  import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+ 7  import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
+ 8  import org.springframework.security.config.annotation.web.configurers.HeadersConfigurer;
+ 9  import org.springframework.security.web.SecurityFilterChain;
+10
+11  @Configuration
+12  @RequiredArgsConstructor
+13  public class SecurityConfig {
+14      @Bean
+15      public SecurityFilterChain filterChain(HttpSecurity http) {
+16          http
+17                  .authorizeHttpRequests(
+18                          auth -> auth
+19                                  .requestMatchers("/favicon.ico").permitAll()
+20                                  .requestMatchers("/h2-console/**").permitAll()
+21                                  .requestMatchers("/**").permitAll()
+22                                  .anyRequest().authenticated()
+23                  )
+24                  .headers(
+25                          headers -> headers
+26                                  .frameOptions(
+27                                          HeadersConfigurer.FrameOptionsConfig::sameOrigin
+28                                  )
+29                  )
+30                  .csrf(AbstractHttpConfigurer::disable);
+31
+32          return http.build();
+33      }
+34  }
+```
+
+- **[1]** 시큐리티 관련 설정을 모을 `global.security` 패키지입니다.
+- **[3~9]** Lombok, 스프링 설정, 시큐리티 설정 도구들의 import입니다.
+- **[11]** 설정 클래스입니다. 안의 `@Bean` 메서드가 만든 객체를 스프링이 관리합니다.
+- **[12]** 지금은 주입받을 필드가 없지만, 나중에 필터 등을 주입받을 자리입니다(참고 코드 그대로).
+- **[14~15]** `SecurityFilterChain` 빈을 직접 만듭니다. 이 빈이 있으면 시큐리티 기본 설정 대신 이 설정을 씁니다. `HttpSecurity`는 설정을 조립하는 도구입니다.
+- **[17~23]** 인가 규칙입니다. 위에서부터 처음 맞는 규칙이 적용됩니다.
+  - **[19]** 브라우저가 자동으로 요청하는 아이콘은 누구나 허용합니다.
+  - **[20]** H2 DB 관리 화면은 누구나 허용합니다.
+  - **[21]** `/**`(모든 주소)를 누구나 허용합니다. 사실상 시큐리티가 아무것도 막지 않게 합니다. 인증·인가는 지금까지처럼 `Rq`와 각 메서드의 검사가 합니다.
+  - **[22]** 위에 안 걸린 나머지는 로그인 필요. [21]이 전부를 허용하므로 지금은 쓰이지 않지만, 나중에 [21]을 좁힐 때를 위한 기본값입니다.
+  - [19~20]도 [21]에 포함되지만, 나중에 [21]을 바꿔도 이 둘은 계속 열려 있어야 해서 따로 적어 둡니다.
+- **[24~29]** 응답 헤더 설정입니다. 시큐리티는 기본으로 `X-Frame-Options: DENY`를 붙여 다른 페이지가 이 페이지를 `iframe`으로 넣지 못하게 합니다(클릭재킹 방어). 그런데 h2-console은 화면을 `iframe`으로 나눠 그리므로 깨집니다. `sameOrigin`으로 바꿔 **같은 사이트 안의 iframe**은 허용합니다. 결과 화면의 `x-frame-options: SAMEORIGIN`이 이 설정입니다.
+- **[30]** CSRF 방어를 끕니다. CSRF 방어가 켜져 있으면 POST·PUT·DELETE 요청마다 서버가 발급한 CSRF 토큰이 있어야 해서, 글쓰기 같은 API가 403으로 막힙니다. 이 서버는 화면(폼)을 그리지 않는 REST API이고, 인증 정보를 `Authorization` 헤더로 받거나 쿠키(`HttpOnly`, 기본 `SameSite=Lax`)로 받으므로 CSRF 토큰 방식이 필요 없습니다(98강에서 자세히).
+- **[32]** 조립한 설정으로 필터 체인을 만들어 돌려줍니다.
+
+**테스트 결과**
+
+- 의존성만 넣었을 때: 38개 중 34개 실패(위 96강 메모).
+- `SecurityConfig` 추가 후: `./gradlew test` 전체 통과 (38개, 테스트 코드 변경 없음).
+
+**결과 화면**
+
+전 (의존성만, `SecurityConfig` 없음): `http://localhost:8090/swagger-ui/index.html`에 들어가면 시큐리티 기본 로그인 페이지(`/login`)로 이동
+
+![010 전](docs/images/010-swagger-before.png)
+
+후 (010): Swagger에서 `user1`로 `POST /api/v1/posts` 실행 → 201. CSRF 토큰 없이 POST가 되고, 응답 헤더에 `x-frame-options: SAMEORIGIN`
+
+![010 후](docs/images/010-write.png)
+
+### 확인 질문과 답
+
+- Q. `/**`를 전부 허용하면 시큐리티를 넣은 의미가 없지 않나요?
+  - A. 지금은 그렇습니다. 이 커밋의 목표는 "시큐리티가 들어와도 기존 기능이 그대로 돌아가는 상태"를 만드는 것입니다. 관리자 API 검사도 여전히 각 메서드의 `isAdmin()`이 합니다. 우리 인증을 시큐리티에 연결한 뒤에 [21]을 좁혀 갑니다.
+- Q. CSRF를 끄면 위험하지 않나요?
+  - A. CSRF는 "브라우저가 자동으로 붙여 보내는 쿠키"를 악용하는 공격입니다. `Authorization` 헤더는 브라우저가 자동으로 붙이지 않고, 쿠키는 `SameSite=Lax`(기본값)라서 다른 사이트에서 보낸 POST에는 실리지 않습니다. 상태를 바꾸는 요청을 GET으로 만들지 않는다는 전제에서, REST API는 CSRF 토큰 없이도 안전합니다(98강).
