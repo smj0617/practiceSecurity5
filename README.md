@@ -2452,3 +2452,104 @@ memberService ─(PasswordEncoder 필요)→ securityConfig ─(필터 필요)�
   - A. `doFilter`로 뒤쪽(컨트롤러까지)을 다 실행한 다음, 다시 돌아와서 아래 코드를 계속 실행합니다. 마지막 [58]에서 `doFilter`를 **한 번 더** 부르게 되어 같은 요청이 두 번 처리되는 이상한 일이 생깁니다. 필터에서 "여기서 넘기고 끝"이면 `doFilter` 뒤에 `return`을 붙입니다.
 - Q. 순환 참조를 `@Lazy` 같은 것으로 풀 수도 있지 않나요?
   - A. 가능은 합니다. 하지만 고리 자체가 "암호화 도구가 엉뚱한 곳(시큐리티 필터 설정)에 있어서" 생긴 것이라, 빈을 제자리(`AppConfig`)로 옮겨 고리를 없애는 쪽이 원인을 고치는 방법입니다.
+
+## 커밋 014: 필터는 로그인 안 한 요청도 통과시킨다 (109~110강)
+
+**변경 파일**
+
+| 파일 | 무엇이 바뀌었나 |
+|---|---|
+| `src/main/java/com/back/global/security/CustomAuthenticationFilter.java` | `apiKey`도 `accessToken`도 없으면 바로 다음 필터로 넘기는 8줄 추가 |
+
+109강은 개념만 있는 강의(커밋 013에서 해결한 순환 참조 오류 해설)라 아래 메모로 남깁니다.
+
+### 109강 메모: 순환 참조 오류 읽는 법
+
+앱을 실행(`bootRun`)하면 순환 참조는 이런 그림으로 나옵니다.
+
+```
+The dependencies of some of the beans in the application context form a cycle:
+┌─────┐
+|  customAuthenticationFilter
+↑     ↓
+|  rq
+↑     ↓
+|  memberService
+↑     ↓
+|  securityConfig
+└─────┘
+```
+
+- 위에서 아래로 "↓ 방향이 필요로 한다"로 읽습니다.
+  1. `customAuthenticationFilter`를 만들려면 `rq`가 필요
+  2. `rq`를 만들려면 `memberService`가 필요
+  3. `memberService`를 만들려면 `securityConfig`가 필요(`PasswordEncoder` 빈을 거기서 만들었기 때문)
+  4. `securityConfig`를 만들려면 다시 `customAuthenticationFilter`가 필요 → 원점
+- 생성자 주입은 "필요한 것이 먼저 만들어져 있어야" 하므로, 원을 이루면 아무도 먼저 만들어질 수 없습니다.
+- 오류 메시지 끝의 `spring.main.allow-circular-references=true`는 마지막 수단입니다. 고리 중 가장 어색한 연결(여기서는 `memberService → securityConfig`)을 끊는 것이 정석이고, 커밋 013에서 `PasswordEncoder`를 `AppConfig`로 옮겨 그렇게 했습니다.
+
+### 왜 바꾸나 (110강)
+
+- `CustomAuthenticationFilter`는 **모든 API 요청**을 한 번씩 지나가게 됩니다. 그런데 글 목록·글 상세처럼 로그인하지 않아도 되는 API가 있습니다.
+- 그래서 이 필터의 역할은 "신분증이 있으면 확인해 두는 것"까지입니다. 신분증(인증 정보)이 **아예 없는** 요청은 막지 않고 그대로 통과시킵니다.
+- "이 API는 로그인이 필요하다"는 판단은 필터가 아니라 뒤에서 합니다. 지금은 컨트롤러의 `rq.getActor()`가(`401-1 로그인 후 이용해주세요.`), 나중에는 시큐리티 설정이 합니다.
+- 비유하면, 이 필터는 "모든 사람의 신분증을 확인만 하고, 입장 여부는 다른 경비원이 정하는" 자리입니다.
+- 다음 커밋에서 이 아래에 "인증 정보가 있을 때 실제로 누구인지 확인하는" 코드가 들어갑니다. 그 전에 "없으면 나가기"를 먼저 세워 두는 것입니다(95강의 입구컷).
+
+### 코드 상세 설명
+
+> 줄 번호는 014 커밋 시점의 파일 기준입니다.
+
+**`CustomAuthenticationFilter.java`**
+
+전 (013):
+
+```java
+55          logger.debug("apiKey : " + apiKey);
+56          logger.debug("accessToken : " + accessToken);
+57
+58          filterChain.doFilter(request, response);
+59      }
+60  }
+```
+
+후 (014):
+
+```java
+55          logger.debug("apiKey : " + apiKey);
+56          logger.debug("accessToken : " + accessToken);
+57
+58          boolean isApiKeyExists = !apiKey.isBlank();
+59          boolean isAccessTokenExists = !accessToken.isBlank();
+60
+61          if (!isApiKeyExists && !isAccessTokenExists) {
+62              filterChain.doFilter(request, response);
+63              return;
+64          }
+65
+66          filterChain.doFilter(request, response);
+67      }
+68  }
+```
+
+- **[58]** `apiKey`가 있는지입니다. 헤더도 쿠키도 없으면 위에서 빈 문자열(`""`)이 들어오므로 `isBlank()`로 판단합니다.
+- **[59]** `accessToken`이 있는지입니다. 이름을 붙여 두면 아래 조건이 문장처럼 읽히고, 다음 커밋에서도 다시 씁니다.
+- **[60]** 빈 줄입니다.
+- **[61]** 둘 다 없으면 = 로그인하지 않은 요청이면.
+- **[62]** 아무 검사 없이 다음 필터로 넘깁니다.
+- **[63]** 여기서 끝냅니다. 다음 커밋에서 이 아래에 인증 코드가 들어가므로, 인증 정보 없는 요청이 그 코드로 내려가지 않게 하는 `return`입니다.
+- **[64~65]** 블록 끝과 빈 줄입니다.
+- **[66]** 전의 [58]입니다. 인증 정보가 있는 요청도 아직은 그냥 넘깁니다. 지금은 [62]와 [66]이 같은 일을 하지만, 다음 커밋에서 [65] 자리에 인증 처리가 들어가면 둘이 달라집니다.
+
+**테스트 결과**: `./gradlew test` 전체 통과 (39개, 개수 그대로). 인증 정보가 있든 없든 아직은 모두 통과시키므로 동작은 바뀌지 않습니다.
+
+**결과 화면**: API 응답이 바뀌지 않아 diff를 캡처했습니다.
+
+![014 diff](docs/images/014-diff.png)
+
+### 확인 질문과 답
+
+- Q. 로그인하지 않은 사람이 글쓰기(`POST /api/v1/posts`)를 부르면 필터가 통과시키는데, 괜찮나요?
+  - A. 괜찮습니다. 필터는 통과시키지만 컨트롤러의 `rq.getActor()`가 `401-1 로그인 후 이용해주세요.`로 막습니다. 필터가 직접 막으면 글 목록 같은 공개 API까지 막히게 됩니다.
+- Q. `apiKey`는 없고 `accessToken`만 있는 요청은 어떻게 되나요?
+  - A. [61]의 조건은 "둘 다 없을 때"만 참이므로 통과 처리에 걸리지 않고 아래로 내려갑니다. 쿠키에 `accessToken`만 남은 경우 등이 여기에 해당하고, 다음 커밋의 인증 코드가 처리합니다.
