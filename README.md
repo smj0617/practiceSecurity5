@@ -289,3 +289,225 @@
   - A. 이제는 DB를 보지 않으므로 만료될 때까지 그 회원으로 인증됩니다. 77강에서 말한 "액세스 토큰은 일찍 폐기할 수 없다"는 성질이고, 그래서 만료 시간을 짧게 잡습니다.
 - Q. `authorName: null`은 버그인가요?
   - A. 이 커밋의 한계입니다. 토큰에 닉네임이 없어서 생깁니다. 85강에서 작성자 이름 문제를, 87강에서 내 정보 조회 문제를 다룹니다.
+
+## 커밋 003: 액세스 토큰에 `name` 추가, 내 정보 조회는 DB에서 (85~87강)
+
+**변경 파일**
+
+| 파일 | 무엇이 바뀌었나 |
+|---|---|
+| `src/main/java/com/back/domain/member/member/service/AuthTokenService.java` | 토큰을 만들 때 `name`(닉네임)도 넣고, 꺼낼 때도 `name`을 돌려줌 |
+| `src/main/java/com/back/domain/member/member/entity/Member.java` | 토큰용 생성자가 `name`도 받음(`Member(int id, String username, String name)`), `setName` 추가 |
+| `src/main/java/com/back/global/rq/Rq.java` | payload의 `name`까지 넣어 `new Member(id, username, name)` |
+| `src/main/java/com/back/domain/member/member/controller/ApiV1MemberController.java` | `me()`는 `rq.getActor()`의 `id`로 DB에서 회원을 다시 찾음 |
+| `src/test/java/com/back/domain/member/member/service/AuthTokenServiceTest.java` | `t4`가 payload에 `name`도 있는지 확인 |
+
+참고 코드는 85강(글 작성에서 `findById`), 86강 세 커밋(테스트 → `AuthTokenService` → `Member`·`Rq`·글 작성 원복), 87강(`me()`에서 `findById`)으로 나눴습니다.
+- 85강 코드는 86강 마지막 커밋에서 그대로 되돌아가므로 넣지 않고 메모로만 남겼습니다.
+- 86강 세 커밋은 "토큰에 `name` 추가"라는 개념 하나라 합쳤습니다.
+- 87강은 한 줄만 바뀌는 커밋이라, 진행 규칙대로 같은 문제(토큰으로 만든 회원에 빈 값이 있음)를 다루는 이 커밋에 합쳤습니다.
+
+### 85강 메모: 글 작성 응답의 작성자 이름 (코드는 86강에서 되돌아감)
+
+- 커밋 002 뒤로 글 작성 응답의 `authorName`이 `null`이 되었습니다. 토큰으로 만든 `Member`에는 닉네임이 없기 때문입니다.
+- 강사는 먼저 글 작성 컨트롤러에서 `memberService.findById(rq.getActor().getId()).get()`으로 DB에서 회원을 다시 찾아 해결했습니다. 그런데 이렇게 하면 커밋 002에서 없앤 DB 조회가 다시 생깁니다.
+- **쿠키에 액세스 토큰을 담는다면 claims를 많이 넣으면 왜 안 좋을까?** 쿠키는 **모든 요청에 자동으로** 실립니다. claims가 많을수록 토큰이 길어지고, 요청마다 주고받는 데이터가 늘어납니다. 그래서 꼭 필요한 정보만 넣습니다.
+
+### 86강: `name`까지는 토큰에 넣는 것이 가성비가 좋다
+
+- 이름(닉네임)은 글·댓글 응답의 작성자 표시처럼 **거의 모든 곳에서** 쓰입니다. 그래서 토큰이 조금 길어지는 대신 `name`을 넣어 DB 조회를 아끼는 편이 낫다는 판단입니다.
+- 그래서 85강의 `findById`를 되돌리고, 글 작성은 다시 `rq.getActor()`만 씁니다. 이 저장소는 85강 코드를 넣지 않았으므로 `ApiV1PostController.java`는 바뀌지 않습니다.
+- **주의(강의 내용)**: 쿼리를 줄이려는 강박을 갖지 않습니다. "정보 표현"(클라이언트와의 약속)과 "쿼리 횟수 줄이기"가 부딪히면 **무조건 정보 표현**을 따릅니다. 쿼리가 몇 번 더 실행되는 것은 큰 문제가 아니고, 각 쿼리를 최적화하면 됩니다.
+
+### 87강: 내 정보 조회처럼 최신성이 중요하면 DB를 본다
+
+- 토큰의 값은 **발급할 때의 값**입니다. 사용자가 닉네임을 바꿔도 토큰이 만료될 때까지는 예전 닉네임이 들어 있습니다. 또 토큰에는 `createDate`, `modifyDate`가 없습니다(커밋 002 결과에서 `null`).
+- 내 정보 조회는 화면에 "지금 내 정보"를 보여 주는 API라, 이런 차이가 있으면 안 됩니다. 그래서 `me()`는 토큰으로 **누구인지(`id`)만** 알아내고, 정보 자체는 DB에서 가져옵니다.
+
+### 코드 상세 설명
+
+> 줄 번호는 003 커밋 시점의 파일 기준입니다.
+
+**`AuthTokenService.java`**
+
+전 (002):
+
+```java
+18      String genAccessToken(Member member) {
+19          long id = member.getId();
+20          String username = member.getUsername();
+21
+22          return Ut.jwt.toString(
+23                  secret,
+24                  expireSeconds,
+25                  Map.of("id", id, "username", username)
+26          );
+27      }
+...
+34          int id = (int) parsedPayload.get("id");
+35          String username = (String) parsedPayload.get("username");
+36
+37          return Map.of("id", id, "username", username);
+```
+
+후 (003):
+
+```java
+18      String genAccessToken(Member member) {
+19          long id = member.getId();
+20          String username = member.getUsername();
+21          String name = member.getName();
+22
+23          return Ut.jwt.toString(
+24                  secret,
+25                  expireSeconds,
+26                  Map.of("id", id, "username", username, "name", name)
+27          );
+28      }
+...
+35          int id = (int) parsedPayload.get("id");
+36          String username = (String) parsedPayload.get("username");
+37          String name = (String) parsedPayload.get("name");
+38
+39          return Map.of("id", id, "username", username, "name", name);
+```
+
+- **[21]** 새 줄입니다. 회원의 이름을 꺼냅니다. `getName()`은 `nickname`을 돌려줍니다.
+- **[26]** 전의 [25]입니다. 토큰 claims에 `"name"`을 하나 더 넣습니다. 토큰을 디코딩하면 payload에 `"name":"유저1"`이 보입니다.
+- **[37]** 새 줄입니다. 검증을 통과한 payload에서 `name`을 꺼냅니다.
+- **[39]** 전의 [37]입니다. 돌려주는 `Map`에 `name`을 더합니다. 이 `Map`을 `Rq`가 받습니다.
+- 위에 줄이 하나 생겨 `payload` 메서드 전체가 한 줄씩 밀렸습니다(전 [29~38] → 후 [30~40]).
+
+**`Member.java`**
+
+전 (002):
+
+```java
+22      public Member(int id, String username) {
+23          setId(id);
+24          this.username = username;
+25      }
+```
+
+후 (003):
+
+```java
+22      public Member(int id, String username, String name) {
+23          setId(id);
+24          this.username = username;
+25          setName(name);
+26      }
+...
+35      public String getName() {
+36          return nickname;
+37      }
+38
+39      public void setName(String name) {
+40          this.nickname = name;
+41      }
+42
+```
+
+- **[22]** 토큰용 생성자가 세 번째 인자 `name`을 받습니다.
+- **[25]** 새 줄입니다. 받은 이름을 `setName`으로 넣습니다.
+- **[39~41]** 새 메서드입니다. 이 클래스는 바깥에서 "이름"(`getName`)이라고 부르지만 필드 이름은 `nickname`입니다. 그래서 `getName`과 짝이 맞게 `setName`을 만들어 `nickname`에 넣습니다. 생성자에서 `this.nickname = name`이라고 직접 쓰지 않고 `setName`을 쓰는 것은, "이름"이라는 개념을 `getName`/`setName` 한 쌍으로 다루려는 강사의 방식입니다.
+- **[42]** 다음 메서드(`modifyApiKey`)와 사이의 빈 줄입니다.
+
+**`Rq.java`**
+
+전 (002):
+
+```java
+52                  String username = (String) payload.get("username");
+53
+54                  member = new Member(id, username);
+```
+
+후 (003):
+
+```java
+52                  String username = (String) payload.get("username");
+53                  String name = (String) payload.get("name");
+54
+55                  member = new Member(id, username, name);
+```
+
+- **[53]** 새 줄입니다. payload에서 `name`을 꺼냅니다(`AuthTokenService.payload`의 [39]에서 넣은 값).
+- **[55]** 전의 [54]입니다. 이름까지 넣어 회원 객체를 만듭니다. 이제 글 작성 응답의 `authorName`이 다시 채워지고, 여전히 회원 조회 SQL은 없습니다.
+
+**`ApiV1MemberController.java`**
+
+전 (002):
+
+```java
+121         Member actor = rq.getActor();
+```
+
+후 (003):
+
+```java
+121         Member actor = memberService.findById(rq.getActor().getId()).get();
+```
+
+- **[121]** `rq.getActor()`로 **누구인지**만 확인하고(`getId()`), 그 `id`로 DB에서 회원을 다시 찾습니다. 그래서 응답의 `name`, `createDate`, `modifyDate`가 항상 DB의 최신 값입니다. `getActor()`가 이미 인증을 통과시킨 회원이라 DB에 있다고 보고 `.get()`을 씁니다.
+- `memberService`는 이 컨트롤러에 이미 주입되어 있어서(로그인·회원가입에서 사용) 필드나 import는 추가하지 않았습니다.
+
+**`AuthTokenServiceTest.java`**
+
+전 (002):
+
+```java
+124                         Map.of(
+125                                 "id", memberUser1.getId(),
+126                                 "username", memberUser1.getUsername()
+127                         )
+```
+
+후 (003):
+
+```java
+124                         Map.of(
+125                                 "id", memberUser1.getId(),
+126                                 "username", memberUser1.getUsername(),
+127                                 "name", memberUser1.getName()
+128                         )
+```
+
+- **[126]** 뒤에 항목이 하나 더 생겨 끝에 쉼표가 붙었습니다.
+- **[127]** 새 줄입니다. 토큰에서 꺼낸 payload에 `"name": "유저1"`도 들어 있는지 확인합니다(`containsAllEntriesOf`).
+
+**테스트 결과**: `./gradlew test` 전체 통과 (31개, 개수는 그대로이고 `AuthTokenServiceTest.t4`의 확인 항목이 늘었습니다).
+
+**직접 확인** (`bootRun` 후 Swagger `Authorize`에 값을 넣고 실행, 로그의 SQL 확인)
+
+| 요청 | 전 (002) | 후 (003) | 후: 회원 조회 SQL |
+|---|---|---|---|
+| `POST /api/v1/posts` (`wrong-api-key {토큰}`) | 201, `authorName: null` | 201, `authorName: "유저1"` | 없음 (바로 `insert into post`) |
+| `GET /api/v1/members/me` (`user1 {토큰}`) | `name`, `createDate`, `modifyDate` 모두 `null`, 메시지 `null님의 정보입니다.` | 모두 채워짐, `유저1님의 정보입니다.` | `where m1_0.id=?` 한 번 |
+
+**결과 화면**
+
+글 작성, 전 (002): `authorName`이 `null` (커밋 002의 결과 화면과 같음)
+
+![003 글 작성 전](docs/images/002-write.png)
+
+글 작성, 후 (003): 토큰의 `name`으로 `authorName`이 `"유저1"`
+
+![003 글 작성 후](docs/images/003-write.png)
+
+내 정보, 전 (002): 토큰으로 만든 회원이라 `name`, `createDate`, `modifyDate`가 `null`
+
+![003 내 정보 전](docs/images/003-me-before.png)
+
+내 정보, 후 (003): DB에서 다시 찾아서 모든 값이 채워짐
+
+![003 내 정보 후](docs/images/003-me.png)
+
+### 확인 질문과 답
+
+- Q. 그러면 `createDate`도 토큰에 넣으면 내 정보 조회에서 DB를 안 봐도 되지 않나요?
+  - A. 넣을 수는 있지만, 토큰 값은 발급 시점에 고정됩니다. 닉네임을 바꾼 직후 내 정보 화면에 예전 이름이 나오면 안 되므로, 최신성이 중요한 API는 DB를 봅니다(87강). 그리고 claims가 늘면 쿠키로 오가는 데이터도 늘어납니다(85강).
+- Q. 글 작성 응답의 `authorName`도 토큰 값이면 닉네임을 바꾼 직후 예전 이름이 나오지 않나요?
+  - A. 그렇습니다. 그래도 작성자 이름은 잠깐 예전 값이어도 괜찮다고 보고, 거의 모든 요청에서 DB 조회를 아끼는 쪽을 택한 것입니다(86강의 "가성비"). 토큰이 만료되어 새로 발급되면 새 이름이 들어갑니다.
+- Q. 이 커밋 전에 발급받은(`name`이 없는) 토큰을 쿠키에 가진 채로 요청하면요?
+  - A. `AuthTokenService.payload`의 [37]에서 `name`이 `null`이 되고, [39]의 `Map.of`는 `null` 값을 허용하지 않아 `NullPointerException`이 납니다. 이 예외는 `Ut.jwt.payload`의 `try` 밖이라 잡히지 않습니다. 개발 중에만 생기는 상황이고, 다시 로그인하면 새 토큰을 받으므로 참고 코드대로 두었습니다. 같은 이유로 닉네임이 `null`인 회원은 토큰 발급([26])에서 실패하지만, 지금은 회원가입 때 닉네임이 항상 들어갑니다.
