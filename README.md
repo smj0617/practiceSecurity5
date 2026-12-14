@@ -2162,3 +2162,293 @@ if (!actor.isAdmin())             // 인가: 너는 여기 들어올 수 있니?
   - A. 요청이 우리 필터에서 멈춥니다. 뒤의 시큐리티 필터도, 컨트롤러도 실행되지 않고 아무 내용 없는 200 응답이 나갑니다. 필터는 막을 이유가 없으면 반드시 다음으로 넘겨야 합니다.
 - Q. `addFilterBefore`를 빼면 이 필터는 실행되지 않나요?
   - A. 실행은 됩니다. `@Component`라서 서블릿 필터로 자동 등록되기 때문입니다. 다만 그때는 시큐리티 필터 체인 **밖에서**, 시큐리티와 상관없는 순서로 실행됩니다. "시큐리티가 인증을 판단하기 직전"이라는 정확한 자리를 보장하려고 `addFilterBefore`로 체인 안에 넣습니다.
+
+## 커밋 013: 필터에서 인증이 필요 없는 요청은 통과, `apiKey`·`accessToken` 꺼내기, 순환 참조 해결 (106~108강)
+
+**변경 파일**
+
+| 파일 | 무엇이 바뀌었나 |
+|---|---|
+| `src/main/java/com/back/global/security/CustomAuthenticationFilter.java` | `Rq` 주입. API가 아니거나 인증이 필요 없는 API면 통과, 그 밖에는 헤더·쿠키에서 `apiKey`·`accessToken`을 꺼내 DEBUG 로그 |
+| `src/main/java/com/back/global/rq/Rq.java` | `getHeader()`, `getCookieValue()`를 `private` → `public` |
+| `src/main/java/com/back/global/security/SecurityConfig.java` | `PasswordEncoder` 빈과 import 2줄 제거(→ `AppConfig`로 이동) |
+| `src/main/java/com/back/global/app/AppConfig.java` | `PasswordEncoder` 빈 추가 |
+
+- 106강은 개념만 있는 강의라 아래 메모로 남깁니다.
+- 107강은 필터 실험 두 개를 하고 원래대로 되돌리는 강의입니다. 최종 코드가 바뀌지 않으므로 커밋하지 않고, 직접 실험한 결과만 메모로 남깁니다.
+- 108강의 참고 커밋 두 개(필터 구현 → 순환 참조 해결)는 첫 커밋만으로는 앱이 뜨지 않으므로 하나로 합쳤습니다.
+
+### 106강 메모: 로그 레벨
+
+| 레벨 | 숫자 | 설명 |
+|---|---|---|
+| TRACE | 0 | 가장 상세, 디버깅용 |
+| DEBUG | 1 | 개발·디버깅용 상세 정보 |
+| INFO | 2 | 스프링 부트 기본값, 일반 정보·서비스 상태 |
+| WARN | 3 | 경고, 문제 가능성 |
+| ERROR | 4 | 에러, 예외 발생 |
+| FATAL | 5 | 치명적 에러 |
+
+- 정한 레벨 **이상**만 출력됩니다. 기본이 INFO라서 커밋 012에서 `com.back: DEBUG`를 넣기 전에는 `logger.debug`가 보이지 않았습니다.
+- 운영에서는 보통 INFO 이상, 개발·테스트에서는 DEBUG로 낮추는 것이 좋습니다.
+
+### 107강 메모: 필터 실험 (커밋하지 않음)
+
+직접 코드를 바꿔 서버를 띄워 확인하고 되돌렸습니다.
+
+- **실험 1**: 필터에서 `/api/`로 시작하는 요청이면 `filterChain.doFilter` 대신 직접 응답을 쓰고 `return`.
+
+  ```java
+  if (request.getRequestURI().startsWith("/api/")) {
+      response.setStatus(HttpServletResponse.SC_NOT_FOUND);
+      response.setContentType("application/json;charset=UTF-8");
+      response.getWriter().write("{\"resultCode\": \"404-1\", \"msg\": \"메롱\"}");
+      return;
+  }
+  ```
+
+  - 결과: `GET /api/v1/posts/1` → `404`, 본문 `{"resultCode": "404-1", "msg": "메롱"}`. 컨트롤러는 실행되지 않습니다. `/swagger-ui/index.html`(API 아님)은 그대로 200.
+  - 의미: 필터는 컨트롤러보다 먼저 실행되고, **요청을 여기서 끝내 버릴 수 있습니다**(입구컷). 시큐리티가 401·403을 내는 것도 이런 방식입니다.
+- **실험 2**: `filterChain.doFilter(request, response);`를 주석 처리.
+  - 결과: `GET /api/v1/posts/1`도 `/swagger-ui/index.html`도 **200, 본문 0바이트**. 아무 응답도 쓰지 않고 다음으로도 넘기지 않았으니 빈 응답이 나갑니다.
+  - 의미: 막을 이유가 없으면 반드시 `doFilter`로 넘겨야 합니다.
+- **원상복구**: 커밋 012 상태로 되돌렸습니다.
+
+### 왜 바꾸나 (108강)
+
+- 우리 필터가 앞으로 할 일은 "`apiKey`/`accessToken`으로 누구인지 알아내 시큐리티에 알려 주기"입니다. 그 첫 단계로 **인증 정보를 꺼내는 것**까지 합니다. 꺼내는 규칙은 `Rq.getActor()`와 같습니다(`Authorization: Bearer {apiKey} {accessToken}` 헤더 우선, 없으면 쿠키).
+- 모든 요청에 이 일을 할 필요는 없습니다. API가 아닌 요청(Swagger 화면, h2-console 등)과 로그인처럼 인증 전에 부르는 API는 **바로 통과**시킵니다(입구컷을 반대로, "할 일 없으면 빨리 내보내기").
+- 필터가 `Rq`를 주입받자 앱이 아예 뜨지 않았습니다(순환 참조). 그래서 `PasswordEncoder` 빈을 `SecurityConfig`에서 `AppConfig`로 옮겨 고리를 끊습니다.
+
+### 순환 참조가 생긴 이유
+
+필터에 `Rq`만 주입하고 `./gradlew test`를 돌리면 39개가 모두 실패합니다. 스프링 컨텍스트가 만들어지지 않기 때문입니다.
+
+```
+Error creating bean with name 'memberService': Requested bean is currently in creation:
+Is there an unresolvable circular reference or an asynchronous initialization dependency?
+```
+
+로그를 따라가면 생성자 주입이 이렇게 한 바퀴를 돕니다.
+
+```
+memberService ─(PasswordEncoder 필요)→ securityConfig ─(필터 필요)→ customAuthenticationFilter
+      ↑                                                                    │
+      └──────────────(MemberService 필요)── rq ←─────(Rq 필요)─────────────┘
+```
+
+- `PasswordEncoder` 빈을 `SecurityConfig`가 만들고 있어서, `MemberService`를 만들려면 `SecurityConfig`가 먼저 있어야 했습니다.
+- `SecurityConfig`는 생성자로 필터를, 필터는 `Rq`를, `Rq`는 `MemberService`를 원합니다.
+- 생성자 주입끼리 원을 이루면 누구도 먼저 만들어질 수 없습니다.
+- 해결: `PasswordEncoder`를 아무것도 주입받지 않는 `AppConfig`로 옮깁니다. 그러면 `MemberService → AppConfig`에서 끝나 고리가 끊깁니다. "비밀번호 암호화 도구"는 시큐리티 필터 설정과 상관없는 앱 전체의 도구라 `AppConfig`에 두는 것이 더 자연스럽기도 합니다.
+
+### 코드 상세 설명
+
+> 줄 번호는 013 커밋 시점의 파일 기준입니다.
+
+**`CustomAuthenticationFilter.java`**
+
+전 (012):
+
+```java
+ 1  package com.back.global.security;
+ 2
+ 3  import jakarta.servlet.FilterChain;
+...
+11  import java.io.IOException;
+12
+13  @Component
+14  @RequiredArgsConstructor
+15  public class CustomAuthenticationFilter extends OncePerRequestFilter {
+16      @Override
+17      protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain filterChain) throws ServletException, IOException {
+18          logger.debug("Processing request for " + request.getRequestURI());
+19
+20          filterChain.doFilter(request, response);
+21      }
+22  }
+```
+
+후 (013):
+
+```java
+ 1  package com.back.global.security;
+ 2
+ 3  import com.back.global.exception.ServiceException;
+ 4  import com.back.global.rq.Rq;
+ 5  import jakarta.servlet.FilterChain;
+...
+13  import java.io.IOException;
+14  import java.util.List;
+15
+16  @Component
+17  @RequiredArgsConstructor
+18  public class CustomAuthenticationFilter extends OncePerRequestFilter {
+19      private final Rq rq;
+20
+21      @Override
+22      protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain filterChain) throws ServletException, IOException {
+23          logger.debug("Processing request for " + request.getRequestURI());
+24
+25          // API 요청이 아니라면 패스
+26          if (!request.getRequestURI().startsWith("/api/")) {
+27              filterChain.doFilter(request, response);
+28              return;
+29          }
+30
+31          // 인증, 인가가 필요없는 API 요청이라면 패스
+32          if (List.of("/api/v1/members/login", "/api/v1/members/logout", "/api/v1/members/join").contains(request.getRequestURI())) {
+33              filterChain.doFilter(request, response);
+34              return;
+35          }
+36
+37          String apiKey;
+38          String accessToken;
+39
+40          String headerAuthorization = rq.getHeader("Authorization", "");
+41
+42          if (!headerAuthorization.isBlank()) {
+43              if (!headerAuthorization.startsWith("Bearer "))
+44                  throw new ServiceException("401-2", "Authorization 헤더가 Bearer 형식이 아닙니다.");
+45
+46              String[] headerAuthorizationBits = headerAuthorization.split(" ", 3);
+47
+48              apiKey = headerAuthorizationBits[1];
+49              accessToken = headerAuthorizationBits.length == 3 ? headerAuthorizationBits[2] : "";
+50          } else {
+51              apiKey = rq.getCookieValue("apiKey", "");
+52              accessToken = rq.getCookieValue("accessToken", "");
+53          }
+54
+55          logger.debug("apiKey : " + apiKey);
+56          logger.debug("accessToken : " + accessToken);
+57
+58          filterChain.doFilter(request, response);
+59      }
+60  }
+```
+
+- **[3~4]** 형식이 틀린 헤더에 던질 `ServiceException`, 헤더·쿠키를 읽을 `Rq`의 import입니다. **[14]** [32]의 `List.of`용 import입니다.
+- **[19]** `Rq`를 주입받습니다. 헤더·쿠키를 읽는 코드가 이미 `Rq`에 있으니 다시 쓰지 않고 빌려 씁니다. `Rq`는 싱글톤이지만, 안에 주입된 `HttpServletRequest`가 스프링이 넣어 준 프록시라서 호출할 때마다 **지금 처리 중인 요청**을 가리킵니다. 그래서 필터에서 써도 매 요청의 헤더·쿠키를 읽습니다.
+- **[25~29]** 주소가 `/api/`로 시작하지 않으면(Swagger 화면, h2-console, favicon 등) 인증 정보를 볼 필요가 없으니 **바로 다음 필터로 넘기고 끝**냅니다. `return`이 없으면 아래 코드까지 실행되므로 꼭 있어야 합니다.
+- **[31~35]** 로그인·로그아웃처럼 아직 인증 정보가 없거나 필요 없는 API도 바로 통과시킵니다.
+  - 참고 코드 그대로 `/api/v1/members/join`이 들어 있지만, 이 프로젝트의 회원가입 주소는 `POST /api/v1/members`라서 이 항목은 실제로는 걸리지 않습니다. 지금은 아래에서 값을 꺼내 로그만 남기므로 동작에 영향은 없습니다.
+- **[37~38]** 꺼낼 두 값입니다. 아래 `if`/`else` 양쪽에서 반드시 값이 들어가므로 초기값 없이 선언합니다.
+- **[40]** `Authorization` 헤더를 읽습니다. 없으면 빈 문자열입니다.
+- **[42~49]** 헤더가 있으면 `Bearer {apiKey} {accessToken}` 형식으로 보고 나눕니다(`Rq.getActor()`와 같은 규칙).
+  - **[43~44]** `Bearer `로 시작하지 않으면 401-2를 던집니다. 다만 필터에서 던진 예외는 컨트롤러 밖이라 `GlobalExceptionHandler`가 잡지 못합니다. 예쁜 `RsData` 응답으로 바꾸는 일은 이후 강의 몫입니다.
+  - **[46]** 공백으로 최대 3조각으로 나눕니다(`Bearer`, `apiKey`, `accessToken`).
+  - **[48~49]** 둘째 조각이 `apiKey`, 셋째 조각이 있으면 `accessToken`, 없으면 빈 문자열입니다(`apiKey`만 보내는 경우).
+- **[50~53]** 헤더가 없으면 쿠키 `apiKey`, `accessToken`에서 꺼냅니다(브라우저 로그인 방식).
+- **[55~56]** 꺼낸 값을 DEBUG 로그로 확인합니다. 다음 강의에서 이 값으로 회원을 찾아 시큐리티에 넘기게 됩니다. (토큰을 로그에 남기는 것은 개발 중 확인용이고, 운영에서는 레벨을 올려 찍히지 않게 해야 합니다.)
+- **[58]** 아직은 꺼내기만 하고 막지는 않으므로 항상 다음 필터로 넘깁니다.
+
+**`Rq.java`**
+
+전 (012):
+
+```java
+79      private String getHeader(String name, String defaultValue) {
+...
+96      private String getCookieValue(String name, String defaultValue) {
+```
+
+후 (013):
+
+```java
+79      public String getHeader(String name, String defaultValue) {
+...
+96      public String getCookieValue(String name, String defaultValue) {
+```
+
+- **[79], [96]** 필터([40], [51~52])가 쓸 수 있게 `public`으로 엽니다. 몸체는 그대로입니다.
+
+**`SecurityConfig.java`**
+
+전 (012):
+
+```java
+ 8  import org.springframework.security.config.annotation.web.configurers.HeadersConfigurer;
+ 9  import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+10  import org.springframework.security.crypto.password.PasswordEncoder;
+11  import org.springframework.security.web.SecurityFilterChain;
+...
+17      private final CustomAuthenticationFilter customAuthenticationFilter;
+18
+19      @Bean
+20      public PasswordEncoder passwordEncoder() {
+21          return new BCryptPasswordEncoder();
+22      }
+23
+24      @Bean
+25      public SecurityFilterChain filterChain(HttpSecurity http) {
+```
+
+후 (013):
+
+```java
+ 8  import org.springframework.security.config.annotation.web.configurers.HeadersConfigurer;
+ 9  import org.springframework.security.web.SecurityFilterChain;
+...
+15      private final CustomAuthenticationFilter customAuthenticationFilter;
+16
+17      @Bean
+18      public SecurityFilterChain filterChain(HttpSecurity http) {
+```
+
+- 전 **[9~10]** BCrypt import 2줄, 전 **[19~23]** `passwordEncoder()` 빈 5줄을 지웠습니다. 순환 고리에서 `MemberService → SecurityConfig` 연결을 끊는 변경입니다. 나머지(필터 체인 설정)는 그대로입니다.
+
+**`AppConfig.java`**
+
+전 (012):
+
+```java
+ 3  import org.springframework.beans.factory.annotation.Autowired;
+ 4  import org.springframework.context.annotation.Configuration;
+ 5  import org.springframework.core.env.Environment;
+...
+28      public static boolean isNotProd() {
+29          return !isProd();
+30      }
+31  }
+```
+
+후 (013):
+
+```java
+ 3  import org.springframework.beans.factory.annotation.Autowired;
+ 4  import org.springframework.context.annotation.Bean;
+ 5  import org.springframework.context.annotation.Configuration;
+ 6  import org.springframework.core.env.Environment;
+ 7  import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+ 8  import org.springframework.security.crypto.password.PasswordEncoder;
+...
+31      public static boolean isNotProd() {
+32          return !isProd();
+33      }
+34
+35      @Bean
+36      public PasswordEncoder passwordEncoder() {
+37          return new BCryptPasswordEncoder();
+38      }
+39  }
+```
+
+- **[4], [7~8]** `@Bean`과 BCrypt 관련 import입니다.
+- **[35~38]** `SecurityConfig`에 있던 것과 똑같은 빈입니다. `AppConfig`는 생성자로 아무것도 주입받지 않으므로 다른 빈과 고리를 만들지 않습니다. `MemberService`는 빈 타입(`PasswordEncoder`)으로 주입받으므로 고칠 필요가 없습니다.
+
+**테스트 결과**
+
+- 필터에 `Rq`만 주입했을 때: 39개 모두 실패(순환 참조로 스프링 컨텍스트 생성 실패).
+- `PasswordEncoder`를 `AppConfig`로 옮긴 뒤: `./gradlew test` 전체 통과 (39개).
+
+**결과 화면**: API 응답은 그대로라 서버 콘솔 로그를 캡처했습니다. Swagger 화면·로그인은 바로 통과(주소 한 줄만), `GET /api/v1/members/me`는 헤더로 보내든 쿠키로 보내든 `apiKey`·`accessToken`을 꺼냅니다.
+
+![013 필터 로그](docs/images/013-filter-log.png)
+
+### 확인 질문과 답
+
+- Q. [28], [34]의 `return`을 빠뜨리면 어떻게 되나요?
+  - A. `doFilter`로 뒤쪽(컨트롤러까지)을 다 실행한 다음, 다시 돌아와서 아래 코드를 계속 실행합니다. 마지막 [58]에서 `doFilter`를 **한 번 더** 부르게 되어 같은 요청이 두 번 처리되는 이상한 일이 생깁니다. 필터에서 "여기서 넘기고 끝"이면 `doFilter` 뒤에 `return`을 붙입니다.
+- Q. 순환 참조를 `@Lazy` 같은 것으로 풀 수도 있지 않나요?
+  - A. 가능은 합니다. 하지만 고리 자체가 "암호화 도구가 엉뚱한 곳(시큐리티 필터 설정)에 있어서" 생긴 것이라, 빈을 제자리(`AppConfig`)로 옮겨 고리를 없애는 쪽이 원인을 고치는 방법입니다.
