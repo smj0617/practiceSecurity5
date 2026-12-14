@@ -2553,3 +2553,277 @@ The dependencies of some of the beans in the application context form a cycle:
   - A. 괜찮습니다. 필터는 통과시키지만 컨트롤러의 `rq.getActor()`가 `401-1 로그인 후 이용해주세요.`로 막습니다. 필터가 직접 막으면 글 목록 같은 공개 API까지 막히게 됩니다.
 - Q. `apiKey`는 없고 `accessToken`만 있는 요청은 어떻게 되나요?
   - A. [61]의 조건은 "둘 다 없을 때"만 참이므로 통과 처리에 걸리지 않고 아래로 내려갑니다. 쿠키에 `accessToken`만 남은 경우 등이 여기에 해당하고, 다음 커밋의 인증 코드가 처리합니다.
+
+## 커밋 015: 필터에서 `apiKey`·`accessToken`으로 인증, 유효하지 않으면 컨트롤러 전에 입구컷 (111~112강)
+
+**변경 파일**
+
+| 파일 | 무엇이 바뀌었나 |
+|---|---|
+| `src/main/java/com/back/global/security/CustomAuthenticationFilter.java` | `MemberService` 주입. 인증 정보가 하나라도 있으면 회원 확인·토큰 재발급. 본문을 `work()`로 옮기고 `ServiceException`을 직접 잡아 JSON 응답 |
+| `src/main/java/com/back/global/rq/Rq.java` | `setHeader()`를 `private` → `public` |
+| `src/test/java/com/back/domain/post/post/controller/ApiV1PostControllerTest.java` | `t11`에서 "컨트롤러가 처리했는지" 확인 2줄 제거 |
+
+- 111강(필터에서 인증 수행)만 적용하면 `t11`이 실패합니다. 그 실패를 112강(필터에서 예외 직접 처리)이 고칩니다. 테스트가 깨진 채로 커밋하지 않으려고 둘을 하나로 합쳤습니다.
+- 참고 코드와 다른 점 한 가지: 필터의 오류 응답 `Content-Type`을 `application/json` 대신 `application/json;charset=UTF-8`로 했습니다. 참고 코드 그대로면 테스트는 통과하지만 실제 서버에서는 한글이 깨집니다(아래 "한글 깨짐" 참고).
+
+### 왜 바꾸나
+
+- **111강**: 커밋 014까지 필터는 인증 정보를 꺼내기만 했습니다. 이제 `apiKey`·`accessToken` 중 **하나라도 있으면** 필터에서 실제로 누구인지 확인합니다. 방법은 `Rq.getActor()`와 똑같습니다(토큰이 유효하면 토큰 정보로 `Member` 생성, 아니면 `apiKey`로 DB 조회, 토큰이 무효였으면 재발급).
+  - 지금은 `Rq.getActor()`와 **코드가 중복**됩니다. 인증은 요청당 필터에서 한 번만 하면 되므로, `Rq.getActor()` 쪽 로직은 이후 강의에서 없앨 예정입니다(이 저장소 범위인 112강까지는 둘 다 남습니다).
+- **112강**: 필터에서 `apiKey`가 틀리면 `ServiceException(401-3)`이 납니다. 그런데 `GlobalExceptionHandler`(`@RestControllerAdvice`)는 **컨트롤러에서 난 예외만** 잡습니다. 필터는 그보다 앞이라 아무도 잡아 주지 않습니다. 그래서 필터가 직접 `try`/`catch`로 잡아 JSON 응답을 써야 합니다.
+- 결과: 인증 정보가 틀린 요청은 **컨트롤러에 들어가기 전에** 401로 끝납니다(입구컷).
+
+### 111강만 적용했을 때: `t11` 실패
+
+```
+FAIL ApiV1PostControllerTest.글 작성, with wrong authorization header:
+com.back.global.exception.ServiceException: 401-3 : API 키가 유효하지 않습니다.
+39 tests, 1 failures
+```
+
+- `t11`은 `Authorization: Bearer wrong-api-key`로 글쓰기를 요청하고 401-3 응답을 기대합니다.
+- 전에는 컨트롤러의 `rq.getActor()`가 예외를 던졌고, `GlobalExceptionHandler`가 401 응답으로 바꿨습니다.
+- 이제는 그보다 먼저 필터가 같은 예외를 던지는데, 잡는 곳이 없어서 응답이 아니라 **예외 그대로** 테스트 밖으로 터집니다.
+
+### 코드 상세 설명
+
+> 줄 번호는 015 커밋 시점의 파일 기준입니다.
+
+**`CustomAuthenticationFilter.java`**: 위쪽(import, 필드, `doFilterInternal`)
+
+전 (014):
+
+```java
+ 3  import com.back.global.exception.ServiceException;
+ 4  import com.back.global.rq.Rq;
+ 5  import jakarta.servlet.FilterChain;
+...
+13  import java.io.IOException;
+14  import java.util.List;
+15
+16  @Component
+17  @RequiredArgsConstructor
+18  public class CustomAuthenticationFilter extends OncePerRequestFilter {
+19      private final Rq rq;
+20
+21      @Override
+22      protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain filterChain) throws ServletException, IOException {
+23          logger.debug("Processing request for " + request.getRequestURI());
+24
+25          // API 요청이 아니라면 패스
+26          if (!request.getRequestURI().startsWith("/api/")) {
+```
+
+후 (015):
+
+```java
+ 3  import com.back.domain.member.member.entity.Member;
+ 4  import com.back.domain.member.member.service.MemberService;
+ 5  import com.back.global.exception.ServiceException;
+ 6  import com.back.global.rq.Rq;
+ 7  import com.back.global.rsData.RsData;
+ 8  import jakarta.servlet.FilterChain;
+...
+16  import java.io.IOException;
+17  import java.util.List;
+18  import java.util.Map;
+19
+20  @Component
+21  @RequiredArgsConstructor
+22  public class CustomAuthenticationFilter extends OncePerRequestFilter {
+23      private final MemberService memberService;
+24      private final Rq rq;
+25
+26      @Override
+27      protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain filterChain) throws ServletException, IOException {
+28          logger.debug("Processing request for " + request.getRequestURI());
+29
+30          try {
+31              work(request, response, filterChain);
+32          } catch (ServiceException e) {
+33              RsData<Void> rsData = e.getRsData();
+34              response.setContentType("application/json;charset=UTF-8");
+35              response.setStatus(rsData.statusCode());
+36              response.getWriter().write("""
+37                      {
+38                          "resultCode": "%s",
+39                          "msg": "%s"
+40                      }
+41                      """.formatted(rsData.resultCode(), rsData.msg()));
+42          }
+43      }
+44
+45      private void work(HttpServletRequest request, HttpServletResponse response, FilterChain filterChain) throws ServletException, IOException {
+46          // API 요청이 아니라면 패스
+47          if (!request.getRequestURI().startsWith("/api/")) {
+```
+
+- **[3~4]** 인증 결과로 만들 `Member`, 토큰 해석·회원 조회에 쓸 `MemberService`의 import입니다. **[7]** 오류 응답 내용을 담은 `RsData`, **[18]** 토큰 내용(payload)을 받을 `Map`의 import입니다.
+- **[23]** `MemberService`를 주입받습니다. 커밋 013에서 순환 참조 고리를 끊어 두었기 때문에 필터 → `MemberService` 주입이 문제없이 됩니다.
+- **[30~31]** 필터가 하던 일 전부를 `work()`로 옮기고, 여기서는 그것을 `try`로 감싸 부르기만 합니다. 실제 일과 예외 처리를 분리하려는 것입니다.
+- **[32]** `work()` 안에서 난 `ServiceException`(401-2 헤더 형식 오류, 401-3 `apiKey` 오류)을 잡습니다. `filterChain.doFilter`도 `work()` 안에서 부르므로, 뒤쪽에서 난 `ServiceException`이 여기까지 올라오는 경우도 같은 형식으로 응답합니다.
+- **[33]** 예외가 가진 결과 코드·메시지를 `RsData`로 꺼냅니다(`GlobalExceptionHandler`가 쓰는 것과 같은 메서드).
+- **[34]** 응답이 JSON이고 UTF-8임을 알립니다. `getWriter()`를 부르기 **전에** 정해야 글자 인코딩에 반영됩니다.
+- **[35]** HTTP 상태 코드입니다. `401-3`의 앞부분 `401`이 `statusCode()`입니다.
+- **[36~41]** 응답 본문을 직접 씁니다. 컨트롤러 밖이라 객체를 JSON으로 바꿔 주는 스프링 MVC의 도움을 받을 수 없어서 문자열로 만듭니다. `"""`(텍스트 블록)에 `%s` 두 곳을 `formatted`로 채웁니다.
+  - `filterChain.doFilter`를 부르지 않고 메서드가 끝나므로 요청은 여기서 끝납니다. 107강 실험 1과 같은 방식의 입구컷입니다.
+- **[45]** 전의 `doFilterInternal` 본문을 그대로 옮긴 새 메서드입니다. 이 클래스 안에서만 쓰므로 `private`입니다. 아래 [46~85]는 전의 [25~64]와 내용이 같고 위치만 21줄 밀렸습니다.
+
+**`CustomAuthenticationFilter.java`**: 아래쪽(인증 처리)
+
+전 (014):
+
+```java
+61          if (!isApiKeyExists && !isAccessTokenExists) {
+62              filterChain.doFilter(request, response);
+63              return;
+64          }
+65
+66          filterChain.doFilter(request, response);
+67      }
+68  }
+```
+
+후 (015):
+
+```java
+ 82          if (!isApiKeyExists && !isAccessTokenExists) {
+ 83              filterChain.doFilter(request, response);
+ 84              return;
+ 85          }
+ 86
+ 87          Member member = null;
+ 88          boolean isAccessTokenValid = false;
+ 89
+ 90          if (isAccessTokenExists) {
+ 91              Map<String, Object> payload = memberService.payload(accessToken);
+ 92
+ 93              if (payload != null) {
+ 94                  int id = (int) payload.get("id");
+ 95                  String username = (String) payload.get("username");
+ 96                  String name = (String) payload.get("name");
+ 97                  member = new Member(id, username, name);
+ 98
+ 99                  isAccessTokenValid = true;
+100              }
+101          }
+102
+103          if (member == null) {
+104              member = memberService
+105                      .findByApiKey(apiKey)
+106                      .orElseThrow(() -> new ServiceException("401-3", "API 키가 유효하지 않습니다."));
+107          }
+108
+109          if (isAccessTokenExists && !isAccessTokenValid) {
+110              String actorAccessToken = memberService.genAccessToken(member);
+111
+112              rq.setCookie("accessToken", actorAccessToken);
+113              rq.setHeader("Authorization", actorAccessToken);
+114          }
+115
+116          filterChain.doFilter(request, response);
+117      }
+118  }
+```
+
+- **[82~85]** 그대로입니다(커밋 014). 인증 정보가 하나도 없으면 여기서 나갑니다. 그래서 아래는 "하나라도 있는" 요청만 옵니다.
+- **[87~88]** 알아낼 회원과 "토큰이 유효했는지"를 담을 변수입니다.
+- **[90~91]** 토큰이 있으면 먼저 토큰을 해석합니다. `payload()`는 서명이 틀리거나 만료됐으면 `null`을 돌려줍니다.
+- **[93~99]** 토큰이 유효하면 그 안의 `id`, `username`, `name`으로 `Member`를 만듭니다. **DB를 조회하지 않습니다**(커밋 002·003의 방식). 유효했다고 표시해 둡니다.
+- **[103~107]** 토큰이 없거나 무효라서 아직 회원을 모르면 `apiKey`로 DB에서 찾습니다. 없으면 `401-3`을 던지고, 이것을 위의 [32]가 잡아 응답합니다.
+- **[109~114]** 토큰을 보냈는데 무효(만료 등)였고 `apiKey`로는 인증됐다면, 새 토큰을 만들어 쿠키와 `Authorization` 응답 헤더로 돌려줍니다(커밋 004의 재발급).
+- **[116]** 인증을 통과한 요청을 다음 필터로 넘깁니다.
+- 여기서 알아낸 `member`는 아직 어디에도 넘기지 않습니다. 컨트롤러는 여전히 `rq.getActor()`로 같은 일을 한 번 더 합니다. 이 결과를 시큐리티에 넘겨 주는 것이 113강 이후의 내용입니다.
+
+**`Rq.java`**
+
+전 (014):
+
+```java
+86      private void setHeader(String name, String value) {
+```
+
+후 (015):
+
+```java
+86      public void setHeader(String name, String value) {
+```
+
+- **[86]** 필터([113])가 응답 헤더를 쓸 수 있게 `public`으로 엽니다. 몸체는 그대로입니다. (`setCookie`는 로그인에서 이미 쓰고 있어서 원래 `public`입니다.)
+
+**`ApiV1PostControllerTest.java`**: `t11`
+
+전 (014):
+
+```java
+265          resultActions
+266                  .andExpect(handler().handlerType(ApiV1PostController.class))
+267                  .andExpect(handler().methodName("write"))
+268                  .andExpect(status().isUnauthorized())
+269                  .andExpect(jsonPath("$.resultCode").value("401-3"))
+270                  .andExpect(jsonPath("$.msg").value("API 키가 유효하지 않습니다."));
+```
+
+후 (015):
+
+```java
+265          resultActions
+266                  .andExpect(status().isUnauthorized())
+267                  .andExpect(jsonPath("$.resultCode").value("401-3"))
+268                  .andExpect(jsonPath("$.msg").value("API 키가 유효하지 않습니다."));
+```
+
+- 전의 **[266~267]** 두 줄을 지웠습니다. "`ApiV1PostController.write`가 이 요청을 처리했다"는 확인인데, 이제 요청이 필터에서 끝나 컨트롤러까지 가지 않으므로 처리한 핸들러가 없습니다. 남겨 두면 `No handler`로 실패합니다.
+- **[266~268]** 상태 코드 401, 결과 코드, 메시지 확인은 그대로입니다. 클라이언트가 받는 응답은 같아야 하기 때문입니다.
+
+### 한글 깨짐: 참고 코드와 다르게 한 부분
+
+참고 코드는 [34]가 `response.setContentType("application/json")`입니다. 이대로 실제 서버를 띄워 확인하니 이렇게 나왔습니다.
+
+```
+$ curl -H "Authorization: Bearer wrong-api-key" http://localhost:8090/api/v1/posts
+{
+    "resultCode": "401-3",
+    "msg": "API ?? ???? ????."
+}
+```
+
+- 서블릿 응답의 기본 글자 인코딩은 ISO-8859-1이라 한글을 표현하지 못해 `?`가 됩니다.
+- 테스트(`MockMvc`)는 실제 서버(톰캣)를 거치지 않는 가짜 응답 객체를 쓰는데, 거기서는 한글이 깨지지 않아 통과합니다. 그래서 테스트만으로는 드러나지 않고, 실제 서버로 확인해야 보입니다.
+- `application/json;charset=UTF-8`로 바꾸니 실제 서버에서도 `"msg": "API 키가 유효하지 않습니다."`로 나옵니다. 107강 실험 1의 코드도 이 형태였습니다.
+
+**테스트 결과**
+
+- 111강만 적용: 39개 중 1개 실패(`t11`).
+- 112강까지 적용: `./gradlew test` 전체 통과 (39개).
+
+**실제 서버에서 확인한 것**
+
+| 요청 | 결과 |
+|---|---|
+| `GET /api/v1/posts` (인증 정보 없음) | 200. 필터가 그냥 통과시킴 |
+| `GET /api/v1/posts` + `Bearer wrong-api-key` | **401-3**. 전에는 공개 API라 200이었음 |
+| `GET /api/v1/posts` + `Authorization: Basic abc` | 401-2 `Authorization 헤더가 Bearer 형식이 아닙니다.` |
+| `GET /api/v1/members/me` + `Bearer user1` | 200 |
+| `GET /api/v1/members/me` + `Bearer user1 wrong-token` | 200, `Set-Cookie: accessToken=…` **2번**, `Authorization` 응답 헤더 |
+
+- 둘째 줄이 이번 커밋의 동작 변화입니다. 로그인이 필요 없는 API라도 **틀린 신분증을 내밀면** 입구에서 막힙니다. 신분증을 아예 안 내면 통과합니다.
+- 마지막 줄에서 쿠키가 두 번 내려오는 것은, 필터와 `Rq.getActor()`가 각각 한 번씩 재발급하기 때문입니다. 위에서 말한 중복이 눈에 보이는 지점이고, `Rq.getActor()`의 로직을 없애면 한 번이 됩니다.
+
+**결과 화면**: Swagger `Authorize`에 `wrong-api-key`만 넣고 `POST /api/v1/posts` 실행
+
+전 (014): 컨트롤러까지 간 뒤 `GlobalExceptionHandler`가 응답. `"data": null`이 있음
+
+![015 전](docs/images/015-write-before.png)
+
+후 (015): 필터가 직접 쓴 응답. `resultCode`, `msg`만 있음
+
+![015 후](docs/images/015-write.png)
+
+### 확인 질문과 답
+
+- Q. 왜 `GlobalExceptionHandler`가 필터의 예외를 못 잡나요?
+  - A. `@RestControllerAdvice`는 스프링 MVC(`DispatcherServlet`)가 컨트롤러를 실행하다 난 예외를 처리하는 장치입니다. 필터는 `DispatcherServlet`보다 앞에서 실행되므로 그 범위 밖입니다. 그래서 필터에서는 `try`/`catch`로 직접 응답을 만들어야 합니다.
+- Q. 전과 후의 응답 본문이 조금 다른데(`"data": null` 유무) 괜찮나요?
+  - A. `resultCode`와 `msg`는 같아서 테스트와 일반적인 클라이언트 처리에는 문제가 없습니다. 다만 완전히 같게 하려면 필터에서도 `RsData`를 JSON 변환기로 직렬화해 쓰면 됩니다. 강의 코드는 문자열로 직접 쓰는 간단한 방식을 택했습니다.
