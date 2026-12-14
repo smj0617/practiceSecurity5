@@ -969,3 +969,127 @@ if (!actor.isAdmin())             // 인가: 너는 여기 들어올 수 있니?
   - A. 200으로 전체 목록이 나옵니다. 컨트롤러가 `rq.getActor()`를 부르지 않으니 인증 검사가 아예 없습니다. 테스트 `t1`도 인증 없이 성공합니다.
 - Q. 글 작성자만 글을 수정할 수 있게 하는 검사는 스프링 시큐리티의 "인가"인가요?
   - A. 아닙니다. 시큐리티의 인가는 "이 엔드포인트에 들어올 수 있나"만 봅니다. 작성자 확인은 계속 `Post.checkActorCanModify` 같은 우리 코드가 합니다.
+
+## 커밋 006: 내 정보 조회 응답을 간단하게, `username` 추가 (91강)
+
+**변경 파일**
+
+| 파일 | 무엇이 바뀌었나 |
+|---|---|
+| `src/main/java/com/back/domain/member/member/controller/ApiV1MemberController.java` | `me()`가 `RsData<MemberDto>` 대신 `MemberWithUsernameDto`를 그대로 돌려줌, import 1줄 |
+| `src/test/java/com/back/domain/member/member/controller/ApiV1MemberControllerTest.java` | `t3`, `t4`가 새 응답 모양(`$.id`, …, `$.username`)을 확인 |
+
+참고 코드는 91강을 두 커밋(테스트 먼저 → 구현)으로 나눴는데, 테스트만 있는 커밋이라 진행 규칙대로 구현과 합쳤습니다.
+
+### 왜 바꾸나
+
+- 전에는 `{"resultCode": "200-1", "msg": "유저1님의 정보입니다.", "data": {…}}`처럼 `RsData`로 감쌌습니다. 그런데 내 정보 조회는 성공하면 항상 `200-1`이고, 메시지도 프론트가 쓸 일이 없습니다. 실패(401 등)는 어차피 예외 처리기가 `RsData`로 따로 응답합니다.
+- 그래서 조회 API는 **데이터만** 돌려주도록 간단하게 합니다. 글 다건조회(`GET /api/v1/posts`)나 커밋 005의 관리자 다건조회처럼, 조회 결과 그대로를 주는 방식입니다.
+- 내 정보라서 내 로그인 아이디(`username`)를 보여 줘도 됩니다. 그래서 `MemberDto` 대신 커밋 005에서 만든 `MemberWithUsernameDto`를 씁니다.
+
+### 코드 상세 설명
+
+> 줄 번호는 006 커밋 시점의 파일 기준입니다.
+
+**`ApiV1MemberController.java`**
+
+전 (005):
+
+```java
+ 3  import com.back.domain.member.member.dto.MemberDto;
+ 4  import com.back.domain.member.member.entity.Member;
+...
+118     @GetMapping("/me")
+119     @Transactional(readOnly = true)
+120     public RsData<MemberDto> me() {
+121         Member actor = memberService.findById(rq.getActor().getId()).get();
+122
+123         return new RsData<>(
+124                 "200-1",
+125                 "%s님의 정보입니다.".formatted(actor.getName()),
+126                 new MemberDto(actor)
+127         );
+128     }
+129 }
+```
+
+후 (006):
+
+```java
+ 3  import com.back.domain.member.member.dto.MemberDto;
+ 4  import com.back.domain.member.member.dto.MemberWithUsernameDto;
+ 5  import com.back.domain.member.member.entity.Member;
+...
+119     @GetMapping("/me")
+120     @Transactional(readOnly = true)
+121     public MemberWithUsernameDto me() {
+122         Member actor = memberService.findById(rq.getActor().getId()).get();
+123
+124         return new MemberWithUsernameDto(actor);
+125     }
+126 }
+```
+
+- **[4]** 새 import입니다. 한 줄 늘어서 아래 줄 번호가 1씩 밀렸습니다.
+- **[3]** `MemberDto` import는 그대로 둡니다. 회원가입(`join`)과 로그인 응답에서 계속 씁니다. `RsData` import도 같은 이유로 그대로입니다.
+- **[121]** 전의 [120]입니다. 반환 타입이 `RsData<MemberDto>`에서 `MemberWithUsernameDto`로 바뀌었습니다. 스프링이 이 객체를 바로 JSON 객체로 바꿔 응답합니다.
+- **[122]** 그대로입니다(커밋 003). 토큰으로 누구인지 확인하고 DB에서 최신 정보를 가져옵니다.
+- **[124]** 전의 [123~127] 다섯 줄을 대신합니다. 결과 코드와 메시지 없이, 회원 정보 DTO만 돌려줍니다.
+- **[125~126]** 메서드 끝, 클래스 끝입니다.
+
+**`ApiV1MemberControllerTest.java`**: `t3`([129~137])과 `t4`([155~163])에서 같은 부분이 똑같이 바뀌었습니다.
+
+전 (005), `t3`:
+
+```java
+130                 .andExpect(handler().handlerType(ApiV1MemberController.class))
+131                 .andExpect(handler().methodName("me"))
+132                 .andExpect(status().isOk())
+133                 .andExpect(jsonPath("$.resultCode").value("200-1"))
+134                 .andExpect(jsonPath("$.msg").value("%s님의 정보입니다.".formatted(member.getName())))
+135                 .andExpect(jsonPath("$.data").exists())
+136                 .andExpect(jsonPath("$.data.id").value(member.getId()))
+137                 .andExpect(jsonPath("$.data.createDate").value(Matchers.startsWith(member.getCreateDate().toString().substring(0, 20))))
+138                 .andExpect(jsonPath("$.data.modifyDate").value(Matchers.startsWith(member.getModifyDate().toString().substring(0, 20))))
+139                 .andExpect(jsonPath("$.data.name").value(member.getName()));
+```
+
+후 (006), `t3`:
+
+```java
+130                 .andExpect(handler().handlerType(ApiV1MemberController.class))
+131                 .andExpect(handler().methodName("me"))
+132                 .andExpect(status().isOk())
+133                 .andExpect(jsonPath("$.id").value(member.getId()))
+134                 .andExpect(jsonPath("$.createDate").value(Matchers.startsWith(member.getCreateDate().toString().substring(0, 20))))
+135                 .andExpect(jsonPath("$.modifyDate").value(Matchers.startsWith(member.getModifyDate().toString().substring(0, 20))))
+136                 .andExpect(jsonPath("$.username").value(member.getUsername()))
+137                 .andExpect(jsonPath("$.name").value(member.getName()));
+```
+
+- **[130~132]** 그대로입니다. `me`가 처리하고 200이면 됩니다.
+- 전의 **[133~135]**(`resultCode`, `msg`, `data` 존재 확인)는 지웠습니다. 응답에 이제 그런 키가 없습니다.
+- **[133]** 전의 [136]입니다. `$.data.id` → `$.id`. 회원 정보가 응답의 맨 위에 바로 있으므로 `data.`가 빠집니다.
+- **[134~135]** 전의 [137~138]입니다. 날짜도 같은 이유로 `data.`가 빠졌습니다.
+- **[136]** 새 줄입니다. 새로 들어간 `username`을 확인합니다.
+- **[137]** 전의 [139]입니다. `$.data.name` → `$.name`.
+- `t4`(쿠키로 `apiKey`를 보내는 같은 테스트)도 전 [161~167]이 후 [159~163]으로 똑같이 바뀌었습니다. 위에서 `t3`이 두 줄 줄어서 `t4`의 줄 번호가 2씩 당겨졌습니다.
+
+**테스트 결과**: `./gradlew test` 전체 통과 (33개, 개수 그대로).
+
+**결과 화면**: Swagger `Authorize`에 `user1 {액세스 토큰}`을 넣고 `GET /api/v1/members/me` 실행
+
+전 (005): `resultCode`, `msg`, `data`로 감싼 응답
+
+![006 전](docs/images/006-me-before.png)
+
+후 (006): 회원 정보만, `username` 포함
+
+![006 후](docs/images/006-me.png)
+
+### 확인 질문과 답
+
+- Q. 인증이 실패하면 응답 모양은 어떻게 되나요?
+  - A. 전과 같습니다. `rq.getActor()`가 `ServiceException`을 던지면 전역 예외 처리기가 `{"resultCode": "401-1", "msg": "로그인 후 이용해주세요."}` 같은 `RsData`로 응답합니다. 성공 응답만 간단해졌습니다.
+- Q. 회원가입·로그인 응답도 `RsData`를 빼나요?
+  - A. 이 커밋에서는 아닙니다. 그 응답들은 "회원가입이 완료되었습니다", "환영합니다" 같은 메시지와 결과 코드가 의미가 있어서 그대로 둡니다.
