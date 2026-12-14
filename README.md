@@ -1093,3 +1093,146 @@ if (!actor.isAdmin())             // 인가: 너는 여기 들어올 수 있니?
   - A. 전과 같습니다. `rq.getActor()`가 `ServiceException`을 던지면 전역 예외 처리기가 `{"resultCode": "401-1", "msg": "로그인 후 이용해주세요."}` 같은 `RsData`로 응답합니다. 성공 응답만 간단해졌습니다.
 - Q. 회원가입·로그인 응답도 `RsData`를 빼나요?
   - A. 이 커밋에서는 아닙니다. 그 응답들은 "회원가입이 완료되었습니다", "환영합니다" 같은 메시지와 결과 코드가 의미가 있어서 그대로 둡니다.
+
+## 커밋 007: 관리자용 회원 단건조회 API `GET /api/v1/adm/members/{id}` (92강)
+
+**변경 파일**
+
+| 파일 | 무엇이 바뀌었나 |
+|---|---|
+| `src/main/java/com/back/domain/member/member/controller/ApiV1AdmMemberController.java` | `getItem(@PathVariable int id)` 추가, `PathVariable` import 1줄 |
+| `src/test/java/com/back/domain/member/member/controller/ApiV1AdmMemberControllerTest.java` | `t2` 단건조회 테스트 추가 |
+
+참고 코드는 92강을 두 커밋(테스트 먼저 → 구현)으로 나눴는데, 테스트만 있는 커밋이라 진행 규칙대로 구현과 합쳤습니다.
+
+### 왜 추가하나
+
+- 커밋 005에서 관리자용 회원 **다건**조회를 만들었습니다. 관리자 화면에서 회원 한 명을 눌러 자세히 보려면 **단건**조회도 필요합니다.
+- 응답 모양은 다건조회의 원소 하나와 같은 `MemberWithUsernameDto`입니다. 관리자는 다른 회원의 `username`도 볼 수 있어야 하기 때문입니다.
+- 아직 인증·권한 검사는 없습니다. 아무나 호출할 수 있는 상태이고, 관리자만 쓰게 막는 것은 93강(다음 커밋)에서 합니다.
+
+### 코드 상세 설명
+
+> 줄 번호는 007 커밋 시점의 파일 기준입니다.
+
+**`ApiV1AdmMemberController.java`**
+
+전 (006):
+
+```java
+10  import org.springframework.web.bind.annotation.GetMapping;
+11  import org.springframework.web.bind.annotation.RequestMapping;
+...
+24      @GetMapping
+25      @Transactional(readOnly = true)
+26      public List<MemberWithUsernameDto> getItems() {
+27          List<Member> members = memberService.findAll();
+28
+29          return members.stream()
+30                  .map(MemberWithUsernameDto::new)
+31                  .toList();
+32      }
+33  }
+```
+
+후 (007):
+
+```java
+10  import org.springframework.web.bind.annotation.GetMapping;
+11  import org.springframework.web.bind.annotation.PathVariable;
+12  import org.springframework.web.bind.annotation.RequestMapping;
+...
+25      @GetMapping
+26      @Transactional(readOnly = true)
+27      public List<MemberWithUsernameDto> getItems() {
+28          List<Member> members = memberService.findAll();
+29
+30          return members.stream()
+31                  .map(MemberWithUsernameDto::new)
+32                  .toList();
+33      }
+34
+35      @GetMapping("/{id}")
+36      @Transactional(readOnly = true)
+37      public MemberWithUsernameDto getItem(@PathVariable int id) {
+38          Member member = memberService.findById(id).get();
+39
+40          return new MemberWithUsernameDto(member);
+41      }
+42  }
+```
+
+- **[11]** 새 import입니다. 한 줄 늘어서 아래 줄 번호가 1씩 밀렸습니다(전 [24~32] → 후 [25~33], 내용은 그대로).
+- **[34]** 메서드 사이 빈 줄입니다.
+- **[35]** 클래스의 `@RequestMapping("/api/v1/adm/members")` 뒤에 `/{id}`가 붙어 `GET /api/v1/adm/members/{id}`가 됩니다. `{id}`는 경로의 그 자리 값을 받는 변수 자리입니다.
+- **[36]** 읽기만 하므로 읽기 전용 트랜잭션입니다. 다건조회와 같습니다.
+- **[37]** `@PathVariable int id`: 경로의 `{id}` 값(예: `/1`의 `1`)을 `int`로 바꿔 `id`에 넣습니다. 매개변수 이름과 경로 변수 이름이 같아서 이름을 따로 적지 않습니다. 반환 타입은 `RsData` 없이 DTO 그대로입니다(91강의 조회 API 방식).
+- **[38]** id로 회원을 찾습니다. `findById`는 `Optional<Member>`를 돌려주고, `.get()`으로 꺼냅니다. 없는 id면 `NoSuchElementException`이 납니다(강의 코드 그대로, 이 커밋에서는 없는 id 처리를 하지 않습니다).
+- **[40]** 찾은 회원을 `MemberWithUsernameDto`로 바꿔 돌려줍니다.
+- **[41~42]** 메서드 끝, 클래스 끝입니다.
+
+**`ApiV1AdmMemberControllerTest.java`**
+
+전 (006):
+
+```java
+56                      .andExpect(jsonPath("$[%d].username".formatted(i)).value(member.getUsername()));
+57          }
+58      }
+59  }
+```
+
+후 (007):
+
+```java
+56                      .andExpect(jsonPath("$[%d].username".formatted(i)).value(member.getUsername()));
+57          }
+58      }
+59
+60      @Test
+61      @DisplayName("단건조회")
+62      void t2() throws Exception {
+63          int id = 1;
+64
+65          ResultActions resultActions = mvc
+66                  .perform(
+67                          get("/api/v1/adm/members/" + id)
+68                  )
+69                  .andDo(print());
+70
+71          Member member = memberService.findById(id).get();
+72
+73          resultActions
+74                  .andExpect(handler().handlerType(ApiV1AdmMemberController.class))
+75                  .andExpect(handler().methodName("getItem"))
+76                  .andExpect(status().isOk())
+77                  .andExpect(jsonPath("$.id").value(member.getId()))
+78                  .andExpect(jsonPath("$.createDate").value(Matchers.startsWith(member.getCreateDate().toString().substring(0, 20))))
+79                  .andExpect(jsonPath("$.modifyDate").value(Matchers.startsWith(member.getModifyDate().toString().substring(0, 20))))
+80                  .andExpect(jsonPath("$.name").value(member.getName()))
+81                  .andExpect(jsonPath("$.username").value(member.getUsername()));
+82      }
+83  }
+```
+
+- **[59]** 테스트 사이 빈 줄입니다. 전의 [59] `}`(클래스 끝)는 [83]으로 내려갔습니다.
+- **[60~62]** 새 테스트 `t2`, 이름은 "단건조회"입니다.
+- **[63]** 조회할 회원 id입니다. 초기 데이터에서 1번은 `system` 회원입니다.
+- **[65~69]** `GET /api/v1/adm/members/1`을 보내고 요청·응답을 출력합니다. 인증 헤더는 아직 필요 없습니다.
+- **[71]** 응답과 비교할 회원을 DB에서 직접 가져옵니다.
+- **[74~76]** `ApiV1AdmMemberController.getItem`이 처리했고 200인지 확인합니다.
+- **[77~81]** 응답 맨 위에 있는 `id`, `createDate`, `modifyDate`, `name`, `username`이 DB 값과 같은지 확인합니다. 날짜는 앞 20글자(초 단위 + 소수점까지)만 비교합니다. DB와 JSON의 소수점 자릿수가 달라질 수 있어서입니다(다건조회와 같은 방식).
+- **[82~83]** 메서드 끝, 클래스 끝입니다.
+
+**테스트 결과**: `./gradlew test` 전체 통과 (34개, `t2` 1개 늘어남).
+
+**결과 화면**: Swagger에서 `GET /api/v1/adm/members/{id}`에 `id`=1 입력 후 실행
+
+![007 관리자 단건조회](docs/images/007-adm-member.png)
+
+### 확인 질문과 답
+
+- Q. `/{id}`에 숫자가 아닌 값(예: `/abc`)을 넣으면 어떻게 되나요?
+  - A. `int`로 바꿀 수 없어서 `getItem`이 실행되기 전에 스프링이 타입 변환 오류를 냅니다(400 계열 응답). 메서드 안 코드는 실행되지 않습니다.
+- Q. 지금 이 API는 누가 호출할 수 있나요?
+  - A. 아무나 호출할 수 있습니다. `Rq`도 쓰지 않아서 로그인조차 확인하지 않습니다. 화면에서 `Authorize`에 토큰을 넣었지만 결과에 영향이 없습니다. 관리자만 쓰게 막는 것은 93강(커밋 008)에서 합니다.
