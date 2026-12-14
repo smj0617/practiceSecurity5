@@ -734,3 +734,238 @@
   - A. 안 됩니다. [69]의 조건이 `isAccessTokenExists && !isAccessTokenValid`라서 "토큰을 보냈는데 무효"일 때만 재발급합니다.
 - Q. 왜 쿠키와 응답 헤더 두 곳에 다 싣나요?
   - A. 클라이언트마다 토큰을 보내는 방식이 다르기 때문입니다. 브라우저(쿠키 방식)는 `Set-Cookie`로 자동 교체되고, 헤더로 보내는 클라이언트는 응답 헤더 `Authorization`을 보고 직접 교체합니다.
+
+## 커밋 005: 관리자용 회원 다건조회 API `GET /api/v1/adm/members` (90강)
+
+여기부터 4부(스프링 시큐리티)입니다.
+
+**변경 파일**
+
+| 파일 | 무엇이 바뀌었나 |
+|---|---|
+| `src/main/java/com/back/domain/member/member/controller/ApiV1AdmMemberController.java` | 새 파일. 관리자용 회원 컨트롤러, 회원 전체를 돌려주는 `getItems()` |
+| `src/main/java/com/back/domain/member/member/dto/MemberWithUsernameDto.java` | 새 파일. `MemberDto`에 `username`을 더한 응답 DTO |
+| `src/main/java/com/back/domain/member/member/service/MemberService.java` | `findAll()`과 `List` import 추가 |
+| `src/test/java/com/back/domain/member/member/controller/ApiV1AdmMemberControllerTest.java` | 새 파일. 다건조회 테스트 `t1` |
+
+참고 코드는 90강을 세 커밋(`MemberDto`로 구현 → `MemberWithUsernameDto`로 교체 → 테스트 추가)으로 나눴는데, "관리자용 다건조회 API"라는 개념 하나라 최종 모양으로 합쳤습니다. 참고 코드의 컨트롤러는 `package` 줄 뒤에 빈 줄이 두 개인데, 하나로 썼습니다.
+
+### 이 API는 아직 아무나 부를 수 있다
+
+- 이 커밋의 `getItems()`에는 **인증도 인가도 없습니다.** 로그인하지 않아도, 일반 회원(`user1`)이어도 회원 전체 목록이 나옵니다(아래 결과 화면은 `user1`로 부른 것입니다). 관리자만 쓰게 막는 것은 93강에서 합니다.
+- 스프링 시큐리티 없이 막으려면 강의 예시처럼 **엔드포인트마다** 아래 코드를 넣어야 합니다. 관리자 API가 늘어날수록 같은 코드가 반복됩니다. 이 반복을 없애 주는 것이 스프링 시큐리티입니다(강의 예시일 뿐, 이 커밋에는 넣지 않았습니다).
+
+```java
+Member actor = rq.getActor();     // 인증: 너는 누구니?
+if (!actor.isAdmin())             // 인가: 너는 여기 들어올 수 있니?
+    throw new ServiceException("403-1", "관리자만 접근 가능합니다.");
+```
+
+### 90강 메모: 스프링 시큐리티가 말하는 인증·인가·로그인
+
+| 용어 | 뜻 | 질문으로 말하면 |
+|---|---|---|
+| 인증 | 매 요청마다 요청의 인증 정보(`apiKey`, 액세스 토큰)가 유효한지 보고, **보낸 사람이 누구인지** 알아내는 것. 지금의 `rq.getActor()` | "이 요청을 보낸 너는 누구니?" |
+| 인가 | 인증이 끝난 뒤, 그 사람이 **이 URL(API 엔드포인트)에 들어갈 권한**이 있는지 보는 것 | "네가 누군지는 알겠는데, 네 권한으로 여기 들어갈 수 있니?" |
+| 로그인 | 클라이언트가 `username`, `password`를 보내 **인증 정보를 받아 가는** 것. 지금의 `POST /api/v1/members/login` | 인증과는 완전히 다른 일 |
+
+- 글 수정 때 "요청한 사람이 작성자인가"를 보는 `Post.checkActorCanModify`도 넓은 의미의 인가지만, **스프링 시큐리티가 말하는 인가는 엔드포인트 접근 권한뿐**입니다. 그래서 시큐리티의 인가만으로 모든 인가를 대신할 수는 없습니다.
+
+### 코드 상세 설명
+
+> 줄 번호는 005 커밋 시점의 파일 기준입니다.
+
+**`ApiV1AdmMemberController.java`** (새 파일)
+
+```java
+ 1  package com.back.domain.member.member.controller;
+ 2
+ 3  import com.back.domain.member.member.dto.MemberWithUsernameDto;
+ 4  import com.back.domain.member.member.entity.Member;
+ 5  import com.back.domain.member.member.service.MemberService;
+ 6  import io.swagger.v3.oas.annotations.security.SecurityRequirement;
+ 7  import io.swagger.v3.oas.annotations.tags.Tag;
+ 8  import lombok.RequiredArgsConstructor;
+ 9  import org.springframework.transaction.annotation.Transactional;
+10  import org.springframework.web.bind.annotation.GetMapping;
+11  import org.springframework.web.bind.annotation.RequestMapping;
+12  import org.springframework.web.bind.annotation.RestController;
+13
+14  import java.util.List;
+15
+16  @RestController
+17  @RequestMapping("/api/v1/adm/members")
+18  @RequiredArgsConstructor
+19  @Tag(name = "ApiV1AdmMemberController", description = "관리자용 API 회원 컨트롤러")
+20  @SecurityRequirement(name = "bearerAuth")
+21  public class ApiV1AdmMemberController {
+22      private final MemberService memberService;
+23
+24      @GetMapping
+25      @Transactional(readOnly = true)
+26      public List<MemberWithUsernameDto> getItems() {
+27          List<Member> members = memberService.findAll();
+28
+29          return members.stream()
+30                  .map(MemberWithUsernameDto::new)
+31                  .toList();
+32      }
+33  }
+```
+
+- **[1]** 일반 회원 컨트롤러(`ApiV1MemberController`)와 같은 패키지입니다.
+- **[2]** 빈 줄입니다.
+- **[3~12]** 아래에서 쓰는 클래스들의 import입니다. 응답 DTO([3]), 엔티티([4]), 서비스([5]), Swagger 어노테이션([6~7]), 롬복([8]), 트랜잭션([9]), 스프링 웹 어노테이션([10~12])입니다.
+- **[13]** 빈 줄, **[14]** `List` import, **[15]** 빈 줄입니다.
+- **[16]** JSON을 돌려주는 REST 컨트롤러입니다.
+- **[17]** 이 컨트롤러의 모든 주소는 `/api/v1/adm/members`로 시작합니다. 중간의 `adm`이 "관리자용"이라는 표시입니다. 주소만 봐도 관리자 API인지 알 수 있습니다.
+- **[18]** `final` 필드([22])를 받는 생성자를 롬복이 만들어 줍니다(생성자 주입).
+- **[19]** Swagger UI에서 이 컨트롤러의 API를 묶어 보여 줄 이름과 설명입니다.
+- **[20]** Swagger의 `Authorize`에 넣은 값을 이 컨트롤러의 요청에 `Authorization` 헤더로 붙입니다(praticeSecurity4 커밋 005와 같은 방식).
+- **[21]** 클래스 선언입니다.
+- **[22]** 회원 목록을 가져올 서비스입니다. `Rq`는 아직 쓰지 않으므로 주입하지 않습니다. 그래서 인증 자체가 없습니다.
+- **[23]** 빈 줄입니다.
+- **[24]** `GET /api/v1/adm/members`입니다(경로를 더 붙이지 않음).
+- **[25]** 읽기만 하는 트랜잭션입니다. 다른 조회 API와 같은 방식입니다.
+- **[26]** 응답은 `RsData`로 감싸지 않고 **목록(JSON 배열)을 그대로** 돌려줍니다. 기존 글 다건조회(`GET /api/v1/posts`)와 같은 방식입니다.
+- **[27]** 회원 전체를 가져옵니다.
+- **[28]** 빈 줄입니다.
+- **[29~31]** 엔티티 목록을 스트림으로 바꾸고, 하나씩 `MemberWithUsernameDto`로 바꿔(`::new`는 `member -> new MemberWithUsernameDto(member)`와 같음) 다시 리스트로 모읍니다. 엔티티를 그대로 내보내면 `password`, `apiKey`까지 나가므로 DTO로 필요한 값만 고릅니다.
+- **[32~33]** 메서드 끝과 클래스 끝입니다.
+
+**`MemberWithUsernameDto.java`** (새 파일)
+
+```java
+ 1  package com.back.domain.member.member.dto;
+ 2
+ 3  import com.back.domain.member.member.entity.Member;
+ 4
+ 5  import java.time.LocalDateTime;
+ 6
+ 7  public record MemberWithUsernameDto(
+ 8          int id,
+ 9          LocalDateTime createDate,
+10          LocalDateTime modifyDate,
+11          String username,
+12          String name
+13  ) {
+14      public MemberWithUsernameDto(Member member) {
+15          this(
+16                  member.getId(),
+17                  member.getCreateDate(),
+18                  member.getModifyDate(),
+19                  member.getUsername(),
+20                  member.getName()
+21          );
+22      }
+23  }
+```
+
+- **[1~6]** 패키지, `Member` import, 날짜 타입 import와 빈 줄입니다.
+- **[7]** `record`라서 필드, 생성자, getter가 자동으로 생깁니다. JSON으로 바꿀 때 이 필드 이름이 그대로 키가 됩니다.
+- **[8~10, 12]** 기존 `MemberDto`와 같은 필드(`id`, `createDate`, `modifyDate`, `name`)입니다.
+- **[11]** 새로 더한 `username`입니다. 관리자는 회원의 로그인 아이디까지 봐야 하므로 넣었습니다. 일반 API에서 쓰는 `MemberDto`에는 그대로 없습니다. 아이디는 다른 사람에게 보여 주지 않는 편이 안전하기 때문입니다.
+- **[13]** 레코드 머리 끝, 본문 시작입니다.
+- **[14]** `Member`를 받아 DTO를 만드는 생성자입니다. 컨트롤러의 `MemberWithUsernameDto::new`가 이것을 부릅니다.
+- **[15~21]** `this(...)`로 레코드의 기본 생성자에 순서대로 값을 넘깁니다. 순서는 [8~12]의 필드 순서와 같아야 합니다.
+- **[22~23]** 생성자 끝, 레코드 끝입니다.
+
+**`MemberService.java`**
+
+```java
+ 9  import java.util.List;
+...
+49
+50      public Optional<Member> findById(int id) {
+51          return memberRepository.findById(id);
+52      }
+53
+54      public List<Member> findAll() {
+55          return memberRepository.findAll();
+56      }
+57  }
+```
+
+- **[9]** `List` import입니다. 한 줄 늘어 아래 줄 번호가 1씩 밀렸습니다(`findById`는 전 [49~51] → 후 [50~52]).
+- **[53]** `findById`와 사이의 빈 줄입니다.
+- **[54~56]** 회원 전체 조회입니다. `MemberRepository`는 `JpaRepository`라 `findAll()`이 이미 있고, `select … from member`를 실행합니다. 컨트롤러가 리포지터리를 직접 쓰지 않도록 서비스에 한 줄로 감쌌습니다.
+
+**`ApiV1AdmMemberControllerTest.java`** (새 파일)
+
+```java
+ 1  package com.back.domain.member.member.controller;
+ 2
+ 3  import com.back.domain.member.member.entity.Member;
+...
+16  import java.util.List;
+17
+18  import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+19  import static org.springframework.test.web.servlet.result.MockMvcResultHandlers.print;
+20  import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+21
+22  @ActiveProfiles("test")
+23  @SpringBootTest
+24  @AutoConfigureMockMvc
+25  @Transactional
+26  public class ApiV1AdmMemberControllerTest {
+27      @Autowired
+28      private MemberService memberService;
+29      @Autowired
+30      private MockMvc mvc;
+31
+32      @Test
+33      @DisplayName("다건조회")
+34      void t1() throws Exception {
+35          ResultActions resultActions = mvc
+36                  .perform(
+37                          get("/api/v1/adm/members")
+38                  )
+39                  .andDo(print());
+40
+41          List<Member> members = memberService.findAll();
+42
+43          resultActions
+44                  .andExpect(handler().handlerType(ApiV1AdmMemberController.class))
+45                  .andExpect(handler().methodName("getItems"))
+46                  .andExpect(status().isOk())
+47                  .andExpect(jsonPath("$.length()").value(members.size()));
+48
+49          for (int i = 0; i < members.size(); i++) {
+50              Member member = members.get(i);
+51              resultActions
+52                      .andExpect(jsonPath("$[%d].id".formatted(i)).value(member.getId()))
+53                      .andExpect(jsonPath("$[%d].createDate".formatted(i)).value(Matchers.startsWith(member.getCreateDate().toString().substring(0, 20))))
+54                      .andExpect(jsonPath("$[%d].modifyDate".formatted(i)).value(Matchers.startsWith(member.getModifyDate().toString().substring(0, 20))))
+55                      .andExpect(jsonPath("$[%d].name".formatted(i)).value(member.getName()))
+56                      .andExpect(jsonPath("$[%d].username".formatted(i)).value(member.getUsername()));
+57          }
+58      }
+59  }
+```
+
+- **[1~20]** 패키지와 import입니다. [4~14]는 다른 컨트롤러 테스트와 같은 import(서비스, hamcrest `Matchers`, JUnit, 스프링 테스트, `MockMvc`, 트랜잭션)라 생략했습니다. [18]은 이 테스트가 `get`만 쓰므로 `*` 대신 `get` 하나만 static import합니다.
+- **[22~25]** 다른 컨트롤러 테스트와 같은 설정입니다. `test` 프로필, 스프링 전체 띄우기, `MockMvc` 자동 설정, 테스트마다 롤백.
+- **[27~30]** 기대값을 만들 서비스와 요청을 보낼 `MockMvc`를 주입받습니다.
+- **[32~34]** 다건조회 테스트입니다.
+- **[35~39]** `GET /api/v1/adm/members`를 **아무 인증 정보 없이** 보냅니다. 지금은 인증이 없으므로 성공해야 합니다(93강에서 이 테스트도 관리자 인증을 붙이게 됩니다).
+- **[41]** 비교할 기대값으로 DB의 회원 전체를 직접 가져옵니다.
+- **[43~46]** `getItems`가 처리하고 200이면 됩니다.
+- **[47]** 응답 배열 길이가 DB 회원 수와 같아야 합니다(`$.length()`).
+- **[49~50]** 회원을 하나씩 돌면서
+- **[51~56]** 응답의 `i`번째 항목의 `id`, `createDate`, `modifyDate`(앞 20글자 비교, 소수점 아래 자릿수 차이 대비), `name`, `username`이 DB 값과 같은지 확인합니다. [56]이 새 DTO의 `username`을 확인하는 줄입니다.
+- **[57~59]** `for`, 메서드, 클래스 끝입니다.
+
+**테스트 결과**: `./gradlew test` 전체 통과 (33개 = 32개 + `t1`).
+
+**결과 화면**: Swagger에서 `ApiV1AdmMemberController`의 `GET /api/v1/adm/members` 실행. 일부러 일반 회원 `user1`로 `Authorize`했는데도 200으로 회원 전체(`system`, `admin`, `user1`…)가 `username`과 함께 나옵니다. 아직 관리자 확인이 없다는 뜻입니다.
+
+![005 후](docs/images/005-adm-members.png)
+
+### 확인 질문과 답
+
+- Q. 그냥 `MemberDto`에 `username`을 추가하면 안 되나요?
+  - A. 그러면 일반 API(`/me`, 로그인 응답 등)에도 `username`이 나갑니다. 관리자에게만 필요한 정보라서 DTO를 따로 만들었습니다.
+- Q. 지금 이 API를 비로그인 상태로 부르면 어떻게 되나요?
+  - A. 200으로 전체 목록이 나옵니다. 컨트롤러가 `rq.getActor()`를 부르지 않으니 인증 검사가 아예 없습니다. 테스트 `t1`도 인증 없이 성공합니다.
+- Q. 글 작성자만 글을 수정할 수 있게 하는 검사는 스프링 시큐리티의 "인가"인가요?
+  - A. 아닙니다. 시큐리티의 인가는 "이 엔드포인트에 들어올 수 있나"만 봅니다. 작성자 확인은 계속 `Post.checkActorCanModify` 같은 우리 코드가 합니다.
