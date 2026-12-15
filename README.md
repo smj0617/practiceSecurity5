@@ -1,8 +1,8 @@
-# praticeSecurity5 스프링부트 인증·인가 (76~112강)
+# practiceSecurity5 스프링부트 인증·인가 (76~112강)
 
 - 수업: https://www.slog.gg/p/14181
 - 참고 코드: [jhs512/p-14181-2](https://github.com/jhs512/p-14181-2)
-- 시작점: [praticeSecurity4](https://github.com/smj0617/praticeSecurity4)의 `014` 커밋 상태 (53~75강 결과)
+- 시작점: [practiceSecurity4](https://github.com/smj0617/practiceSecurity4)의 `014` 커밋 상태 (53~75강 결과)
 
 ## 실행 방법
 
@@ -64,7 +64,7 @@
 
 - 액세스 토큰을 만료 전에 못 쓰게 하려면 "블랙리스트"를 만들어 요청마다 DB에서 "이 토큰이 블랙리스트에 있나?"를 확인해야 합니다.
 - 그러면 액세스 토큰의 가장 큰 장점인 **DB 없이 빠른 인증**이 사라집니다.
-- 그래서 폐기하지 않고 **만료 시간을 짧게** 잡아 자연스럽게 못 쓰게 합니다. 탈취당해도 피해가 짧은 시간으로 제한됩니다. 우리 설정은 `custom.accessToken.expirationSeconds`(praticeSecurity4 커밋 012, 20분)입니다.
+- 그래서 폐기하지 않고 **만료 시간을 짧게** 잡아 자연스럽게 못 쓰게 합니다. 탈취당해도 피해가 짧은 시간으로 제한됩니다. 우리 설정은 `custom.accessToken.expirationSeconds`(practiceSecurity4 커밋 012, 20분)입니다.
 
 ### 78강 메모: 리프레시 토큰이 필요한 이유 (코드 커밋 없음)
 
@@ -89,7 +89,7 @@
 | 저장 위치 | 클라이언트 | 서버(DB)와 클라이언트 |
 | 확인 속도 | 매우 빠름 (서명 계산만, DB 없음) | 느림 (DB 조회) |
 
-그래서 요청이 오면 **액세스 토큰을 먼저** 보고, 안 될 때만 `apiKey`로 DB를 봅니다(praticeSecurity4 커밋 014의 `getActor` 순서).
+그래서 요청이 오면 **액세스 토큰을 먼저** 보고, 안 될 때만 `apiKey`로 DB를 봅니다(practiceSecurity4 커밋 014의 `getActor` 순서).
 
 ### 81강: `apiKey`가 틀려도 액세스 토큰만 맞으면 성공한다 (테스트)
 
@@ -821,7 +821,7 @@ if (!actor.isAdmin())             // 인가: 너는 여기 들어올 수 있니?
 - **[17]** 이 컨트롤러의 모든 주소는 `/api/v1/adm/members`로 시작합니다. 중간의 `adm`이 "관리자용"이라는 표시입니다. 주소만 봐도 관리자 API인지 알 수 있습니다.
 - **[18]** `final` 필드([22])를 받는 생성자를 롬복이 만들어 줍니다(생성자 주입).
 - **[19]** Swagger UI에서 이 컨트롤러의 API를 묶어 보여 줄 이름과 설명입니다.
-- **[20]** Swagger의 `Authorize`에 넣은 값을 이 컨트롤러의 요청에 `Authorization` 헤더로 붙입니다(praticeSecurity4 커밋 005와 같은 방식).
+- **[20]** Swagger의 `Authorize`에 넣은 값을 이 컨트롤러의 요청에 `Authorization` 헤더로 붙입니다(practiceSecurity4 커밋 005와 같은 방식).
 - **[21]** 클래스 선언입니다.
 - **[22]** 회원 목록을 가져올 서비스입니다. `Rq`는 아직 쓰지 않으므로 주입하지 않습니다. 그래서 인증 자체가 없습니다.
 - **[23]** 빈 줄입니다.
